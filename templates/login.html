@@ -3,15 +3,14 @@
 {% block content %}
 <div class="form-card">
   <h2>Voter Login &mdash; CNIC + Face</h2>
-  <p class="muted">Apna CNIC likhein, phir camera se apni live photo lein (ya
-     photo file upload karein). Aap ka chehra NADRA record me save photo se
+  <p class="muted">Apna CNIC likhein, phir camera se apni live photo lein. Aap ka chehra NADRA record me save photo se
      milaya jayega &mdash; match honay par hi login hoga. Koi password nahi hai.</p>
   <form method="POST" enctype="multipart/form-data" id="loginForm">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label for="cnic">CNIC Number</label>
     <input type="text" id="cnic" name="cnic" placeholder="42101-1234567-1" maxlength="15" required>
 
-    <label>Live Photo &mdash; Option 1: webcam se lein</label>
+    <label>Live Photo &mdash; webcam se lein</label>
     <div class="scan-wrap" id="scanWrap">
       <video id="cam" autoplay playsinline style="display:none;width:100%;border-radius:6px;background:#111"></video>
       <img id="shot" alt="" style="display:none;width:100%;border:1px solid #ccc;border-radius:6px">
@@ -27,9 +26,6 @@
       <button type="button" class="btn" id="snap" disabled>Capture Photo</button>
     </p>
     <input type="hidden" name="live_photo_data" id="live_photo_data">
-
-    <label for="live_photo_file">Live Photo &mdash; Option 2: photo file upload karein</label>
-    <input type="file" id="live_photo_file" name="live_photo_file" accept="image/*">
 
     <button type="submit" class="btn btn-primary" id="loginBtn">Login</button>
   </form>
@@ -50,7 +46,7 @@
       // empty/black frame can never be submitted as the live photo.
       video.addEventListener('playing', () => { snap.disabled = false; }, { once: true });
     } catch (e) {
-      alert('Camera nahi khul saki. Neeche file upload wala option use karein.');
+      alert('Camera nahi khul saki. Page refresh karke dobara koshish karein.');
     }
   });
 

@@ -231,7 +231,7 @@ def login_with_face(cnic: str, live_image_bytes):
 
     if not live_image_bytes:
         return None, ("Live photo is required \u2014 camera se photo "
-                      "lein ya photo file upload karein.")
+                      "lein.")
 
     ok, detail = face_service.verify_against_nadra_photo(
         photo_path, live_image_bytes)

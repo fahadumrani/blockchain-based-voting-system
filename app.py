@@ -65,12 +65,10 @@ def index():
 
 
 def _live_photo_bytes():
-    """The voter's live photo as bytes: the uploaded file if one was
-    chosen, otherwise the webcam capture (base64 data URL the login
-    page's script puts in the hidden field). None if neither came in."""
-    upload = request.files.get("live_photo_file")
-    if upload is not None and upload.filename:
-        return upload.read()
+    """The voter's LIVE photo as bytes: only the webcam capture (the
+    base64 data URL the login page's script puts in the hidden field).
+    File uploads are not accepted - login is live-camera only. None
+    when no capture came in."""
     data = (request.form.get("live_photo_data") or "").strip()
     if data:
         import base64
