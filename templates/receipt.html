@@ -3,8 +3,8 @@
 {% block content %}
 <div class="form-card receipt">
   {% if sepolia_tx %}
-  <h2>{% if sepolia_pending %}⛓️ Commitment Confirmed on Sepolia{% else %}✅ Vote Revealed &amp; Counted on Sepolia{% endif %}</h2>
-  <p class="muted">This is a REAL Ethereum Sepolia transaction. Commit&#8209;reveal keeps your selection hidden until the reveal phase; after reveal it is publicly visible on-chain (see the privacy note below).</p>
+  <h2>{% if sepolia_pending %}Vote Committed on Sepolia{% else %}Vote Revealed and Counted on Sepolia{% endif %}</h2>
+  <p class="muted">This receipt corresponds to a transaction on the Ethereum Sepolia test network.</p>
   <table class="table kv">
     <tr><th>Receipt</th><td><strong>{{ vote.receipt }}</strong></td></tr>
     <tr><th>Election</th><td>{{ vote.title }} ({{ vote.ballot_type }})</td></tr>
@@ -17,10 +17,10 @@
   {% if sepolia_pending %}
   <div class="alert alert-info">Your vote is committed on-chain. It will be <strong>revealed and counted</strong> when the Election Commission starts the Reveal &amp; Count phase.</div>
   {% endif %}
-  <div class="alert alert-info">Privacy note: commit&#8209;reveal hides the selection only during the commit phase. After reveal, the wallet and chosen candidate are public on Sepolia.</div>
+  <div class="alert alert-info">Privacy note: the commitment conceals the selection until the reveal phase. After the reveal, the selection is publicly visible on-chain.</div>
   {% else %}
-  <h2>✅ Vote Recorded (Local Demo)</h2>
-  <p class="muted">Local Demo receipt - NOT an Ethereum transaction.</p>
+  <h2>Vote Recorded (Local Ledger)</h2>
+  <p class="muted">This receipt was issued by the local ledger. It is not an Ethereum transaction.</p>
   <table class="table kv">
     <tr><th>Receipt Code</th><td><strong>{{ vote.receipt }}</strong></td></tr>
     <tr><th>Election</th><td>{{ vote.title }} ({{ vote.ballot_type }})</td></tr>
@@ -34,7 +34,7 @@
     <tr><th>Block Hash</th><td class="mono">{{ vote.block_hash }}</td></tr>
   </table>
   {% endif %}
-  {% if vote.election_id %}<p><a class="btn" href="{{ url_for('badge', election_id=vote.election_id) }}">&#127941; Download My &ldquo;I Voted&rdquo; Badge</a></p>{% endif %}
+  {% if vote.election_id %}<p><a class="btn" href="{{ url_for('badge', election_id=vote.election_id) }}">Download the &ldquo;I Voted&rdquo; Badge</a></p>{% endif %}
   <p><a class="btn btn-primary" href="{{ url_for('ballots') }}">Back to My Ballots</a></p>
 </div>
 {% endblock %}

@@ -87,7 +87,7 @@ def login():
     # photo (voter_service.login_with_face). There is no password.
     if request.method == "POST":
         if not _csrf_valid():
-            flash("Session expired - please try again.", "error")
+            flash("Session expired. Please try again.", "error")
             return redirect(url_for("login"))
         photo = _live_photo_bytes()
         voter, error = voter_service.login_with_face(
@@ -156,7 +156,7 @@ def vote(election_id):
     if not voter:
         return redirect(url_for("login"))
     if not _csrf_valid():
-        flash("Session expired - please try again.", "error")
+        flash("Session expired. Please try again.", "error")
         return redirect(url_for("ballot", election_id=election_id))
     candidate_id = request.form.get("candidate_id", type=int)
     if candidate_id is None:

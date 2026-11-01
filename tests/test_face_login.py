@@ -121,7 +121,7 @@ def run_tests():
         "cnic": "54401-3333333-3",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("login blocked before NADRA sync",
-          r.status_code == 200 and b"tayyar nahi" in r.data)
+          r.status_code == 200 and b"has not been prepared yet" in r.data)
     check("no session after blocked login",
           client.get("/ballots").status_code == 302)
 
@@ -133,7 +133,7 @@ def run_tests():
         "cnic": "99999-9999999-9",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("unknown CNIC gets the NADRA-office message",
-          b"NADRA record me nahi mila" in r.data)
+          b"was not found in the NADRA record" in r.data)
     check("unknown CNIC logged", "invalid_cnic" in _log_events())
 
     print("== Under-18 citizen ==")
@@ -148,7 +148,7 @@ def run_tests():
         "cnic": "54401-2222222-2",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("no-photo citizen gets the NADRA-office message",
-          b"photo NADRA record me nahi hai" in r.data)
+          b"No photograph is available" in r.data)
     check("no-photo attempt logged",
           "face_login_no_photo" in _log_events())
 
@@ -158,7 +158,7 @@ def run_tests():
         "cnic": "54401-1111111-1",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("no-face live photo gets the friendly chehra message",
-          b"Chehra saaf nazar nahi aya" in r.data)
+          b"No face could be detected in the live" in r.data)
     check("no session after no-face failure",
           client.get("/ballots").status_code == 302)
 
@@ -168,7 +168,7 @@ def run_tests():
         "cnic": "54401-1111111-1",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("no-match denied with the match message",
-          b"match nahi hua" in r.data)
+          b"did not match" in r.data)
     check("no session after no-match",
           client.get("/ballots").status_code == 302)
     check("no-match logged", "face_login_no_match" in _log_events())
@@ -179,7 +179,7 @@ def run_tests():
         "cnic": "54401-1111111-1",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("too-dark live photo gets the roshni message",
-          b"Roshni kam hai" in r.data)
+          b"The photograph is too dark" in r.data)
     check("too-dark attempt logged",
           "face_login_too_dark" in _log_events())
     check("no session after too-dark failure",

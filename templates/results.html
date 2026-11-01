@@ -2,12 +2,12 @@
 {% block title %}Results - E-Voting System{% endblock %}
 {% block content %}
 <h2>Election Results</h2>
-<p class="muted">Results appear here only after the Election Commission officially announces them, and are tallied from validated blockchain ledger records.</p>
+<p class="muted">Results are published on this page after the official announcement and are tallied from validated blockchain records.</p>
 {% for item in data %}
   <div class="form-card">
     <h3>{{ item.election.title }} <span class="badge badge-{{ item.election.status }}">{{ item.election.status|upper }}</span></h3>
     {% if item.visible and item.results %}
-      <p class="muted">Total votes: <strong>{{ item.results.total }}</strong> &middot; Ledger: <strong>validated ✓</strong></p>
+      <p class="muted">Total votes: <strong>{{ item.results.total }}</strong> &middot; Ledger status: <strong>Validated</strong></p>
       {% if item.results.rows %}
       <table class="table">
         <thead><tr><th>Candidate</th><th>Party</th><th>Symbol</th><th>Constituency</th><th>Votes</th></tr></thead>
@@ -24,7 +24,7 @@
         <p>No candidates were registered in this election.</p>
       {% endif %}
     {% else %}
-      <div class="alert alert-info">Results for this election will be shown once the Election Commission announces them.</div>
+      <div class="alert alert-info">The results of this election have not been announced yet.</div>
     {% endif %}
   </div>
 {% else %}

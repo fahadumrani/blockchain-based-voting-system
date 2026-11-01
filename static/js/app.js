@@ -1,24 +1,4 @@
-// Client-side helpers for the E-Voting website (demo prototype).
-
-// Basic CNIC format check before submitting the register form.
-function validateRegister(form) {
-  var cnic = form.cnic.value.trim();
-  var pattern = /^\d{5}-\d{7}-\d$/;
-  if (!pattern.test(cnic)) {
-    alert("Please enter the CNIC in the format 42101-1234567-1 (13 digits).");
-    form.cnic.focus();
-    return false;
-  }
-  if (form.password.value.length < 6) {
-    alert("Password must be at least 6 characters.");
-    return false;
-  }
-  if (form.password.value !== form.confirm.value) {
-    alert("Passwords do not match.");
-    return false;
-  }
-  return true;
-}
+// Client-side helpers for the E-Voting website.
 
 // Ask for confirmation before a vote is cast (cannot be undone).
 function confirmVote(form) {
@@ -31,10 +11,10 @@ function confirmVote(form) {
     .querySelector(".c-name").textContent.trim();
   return confirm(
     "Cast your vote for \"" + name + "\"?\n\n" +
-    "This cannot be changed. One vote per ballot type.");
+    "This action cannot be undone.");
 }
 
-// Auto-format CNIC input as 42101-1234567-1 while typing.
+// Auto-format the CNIC input (54401-5555555-5) while typing.
 document.addEventListener("DOMContentLoaded", function () {
   var cnicInput = document.getElementById("cnic");
   if (cnicInput) {

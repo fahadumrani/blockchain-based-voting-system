@@ -8,7 +8,7 @@
 </head>
 <body>
   <nav class="navbar">
-    <div class="nav-brand">🗳️ E-Voting Pakistan <span class="tag">Demo</span></div>
+    <div class="nav-brand">E-Voting System</div>
     <div class="nav-links">
       <a href="{{ url_for('index') }}">Home</a>
       {% if session.get('voter_id') %}
@@ -30,7 +30,7 @@
     {% block content %}{% endblock %}
   </main>
   <footer class="footer">
-    <p>Educational blockchain voting prototype &mdash; not a production election system.</p>
+    <p>This system is an educational prototype and is not intended for use in a production election.</p>
   </footer>
   <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 </body>

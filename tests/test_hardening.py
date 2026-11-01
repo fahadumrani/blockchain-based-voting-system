@@ -99,7 +99,7 @@ def main():
             lambda p, d: (True, "match:distance=0.1000"))
         v, err = voter_service.login_with_face(CNIC, b"img")
         check("even a MATCHING face is refused while locked",
-              v is None and "band hai" in err)
+              v is None and "locked" in err)
         voting_db.clear_login_failures(h)
         v, err = voter_service.login_with_face(CNIC, b"img")
         check("after clearing, the same face logs in",

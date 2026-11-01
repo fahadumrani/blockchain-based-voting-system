@@ -183,15 +183,16 @@ def login_with_face(cnic: str, live_image_bytes):
         security_log.log("Website", "invalid_cnic",
                          "Face login attempted with an invalid "
                          "CNIC format.")
-        return None, "Invalid CNIC format. Use 42101-1234567-1."
+        return None, ("Invalid CNIC format. Please use the format "
+                      "00000-0000000-0.")
 
     citizen = nadra_db.get_citizen(cnic)
     if citizen is None:
         security_log.log("Website", "invalid_cnic",
                          "Face login attempted with a CNIC that has no "
                          "NADRA record.")
-        return None, ("Ye CNIC NADRA record me nahi mila \u2014 NADRA "
-                      "office se rabta karein")
+        return None, ("This CNIC was not found in the NADRA record. "
+                      "Please contact the NADRA office.")
 
     try:
         age = _age_from_dob(citizen["date_of_birth"])
@@ -214,8 +215,8 @@ def login_with_face(cnic: str, live_image_bytes):
         security_log.log("Website", "face_login_no_photo",
                          "Face login blocked: no photo in the NADRA "
                          "record for this CNIC.")
-        return None, ("Is CNIC ki photo NADRA record me nahi hai \u2014 "
-                      "NADRA office se rabta karein")
+        return None, ("No photograph is available in the NADRA record "
+                      "for this CNIC. Please contact the NADRA office.")
 
     cnic_hash = nadra_db.hash_cnic(cnic)
     voter = voting_db.get_voter_by_cnic_hash(cnic_hash)
@@ -223,8 +224,8 @@ def login_with_face(cnic: str, live_image_bytes):
         security_log.log("Website", "failed_login",
                          "Face login attempted before the voter account "
                          "was created by the NADRA sync.")
-        return None, ("Aap ka voter record abhi tayyar nahi \u2014 "
-                      "election office se rabta karein")
+        return None, ("Your voter record has not been prepared yet. "
+                      "Please contact the election office.")
 
     locked_secs = voting_db.login_lock_seconds(cnic_hash)
     if locked_secs > 0:
@@ -232,17 +233,17 @@ def login_with_face(cnic: str, live_image_bytes):
                          "Face login refused: this CNIC is locked "
                          "after repeated failed matches.")
         mins = max(1, (locked_secs + 59) // 60)
-        return None, (f"Bohat zyada nakam koshishain - ye CNIC "
-                      f"{mins} minute ke liye band hai. Baad me "
-                      "dobara koshish karein.")
+        return None, ("Too many unsuccessful attempts. This CNIC is "
+                      f"locked for {mins} minutes. Please try "
+                      "again later.")
 
     if not live_image_bytes:
         security_log.log("Website", "face_login_no_live_photo",
                          "Login attempted without a live camera "
                          "photo (CNIC hash "
                          f"{cnic_hash[:12]}).")
-        return None, ("Live photo is required \u2014 camera se photo "
-                      "lein.")
+        return None, ("A live photograph is required. Please capture "
+                      "your photograph using the camera.")
 
     ok, detail = face_service.verify_against_nadra_photo(
         photo_path, live_image_bytes)
@@ -257,27 +258,27 @@ def login_with_face(cnic: str, live_image_bytes):
         security_log.log("Website", "face_login_error",
                          "Face login failed: face verification is not "
                          "configured on this machine.", status="error")
-        return None, ("Face verification abhi is system par tayyar nahi "
-                      "hai \u2014 election office se rabta karein.")
+        return None, ("Face verification is not available on this "
+                      "system. Please contact the election office.")
     if detail.startswith("too_dark"):
         security_log.log("Website", "face_login_too_dark",
                          "Face login failed: the live photo is too "
                          "dark to judge.")
-        return None, ("Roshni kam hai \u2014 roshni wali jaga me "
-                      "jakar dobara photo lein.")
+        return None, ("The photograph is too dark. Please move to a "
+                      "well-lit place and capture the photograph again.")
     if detail.startswith("no_face:nadra"):
         security_log.log("Website", "face_login_no_face",
                          "Face login failed: no face could be detected "
                          "in the NADRA record photo.")
-        return None, ("NADRA record wali photo me chehra saaf nahi mila "
-                      "\u2014 NADRA office se rabta karein")
+        return None, ("No face could be detected in the NADRA record "
+                      "photograph. Please contact the NADRA office.")
     if detail.startswith("no_face"):
         security_log.log("Website", "face_login_no_face",
                          "Face login failed: no face detected in the "
                          "live photo.")
-        return None, ("Chehra saaf nazar nahi aya \u2014 roshni me "
-                      "seedha camera ki taraf dekhein aur dobara "
-                      "koshish karein.")
+        return None, ("No face could be detected in the live "
+                      "photograph. Please face the camera directly "
+                      "in good light and try again.")
     if detail.startswith("no_match"):
         if voting_db.record_login_failure(cnic_hash):
             security_log.log("Website", "login_lockout",
@@ -287,13 +288,13 @@ def login_with_face(cnic: str, live_image_bytes):
         security_log.log("Website", "face_login_no_match",
                          "Face login denied: the live face did not "
                          "match the NADRA record photo.")
-        return None, ("Chehra NADRA photo se match nahi hua \u2014 ye "
-                      "chehra doosra lagta hai; login nahi ho sakta")
+        return None, ("The live face did not match the NADRA record "
+                      "photograph. Access denied.")
     security_log.log("Website", "face_login_error",
                      "Face login failed: verification error "
                      f"({detail}).", status="error")
-    return None, ("Face verification mukammal nahi ho saki \u2014 dobara "
-                  "koshish karein.")
+    return None, ("Face verification could not be completed. "
+                  "Please try again.")
 
 
 def _receipt() -> str:
