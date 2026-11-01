@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Ballot - E-Voting System{% endblock %}
+{% block content %}
+{% if election %}
+  <h2>{{ election.title }} <span class="badge badge-{{ election.status }}">{{ election.status|upper }}</span></h2>
+  <p class="muted">Ballot type: <strong>{{ election.ballot_type }}</strong> &middot; Your constituency: <strong>{{ session.get('constituency') }}</strong></p>
+
+  {% if already_voted %}
+    <div class="alert alert-info">✅ You have already voted in this ballot. Thank you for voting!</div>
+  {% elif election.status != 'active' %}
+    <div class="alert alert-error">This election is not open for voting (status: {{ election.status }}).</div>
+  {% elif not candidates %}
+    <div class="alert alert-error">There are no candidates in your constituency ({{ session.get('constituency') }}) for this election.</div>
+  {% else %}
+    <form method="POST" action="{{ url_for('vote', election_id=election.id) }}" onsubmit="return confirmVote(this)">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="candidate-grid">
+        {% for c in candidates %}
+        <label class="candidate-card">
+          <input type="radio" name="candidate_id" value="{{ c.id }}" required>
+          {% if c.photo_path %}<img class="cand-photo" src="{{ url_for('candidate_photo', candidate_id=c.id) }}" alt="Candidate photo">{% endif %}
+          {% if c.symbol_path %}<img class="cand-symbol" src="{{ url_for('candidate_symbol', candidate_id=c.id) }}" alt="Party symbol">{% else %}<div class="symbol">{{ c.symbol or '🎩' }}</div>{% endif %}
+          <div class="c-name">{{ c.name }}</div>
+          <div class="c-party">{{ c.party }}</div>
+          <div class="c-const">{{ c.constituency }}</div>
+        </label>
+        {% endfor %}
+      </div>
+      <button type="submit" class="btn btn-primary">Cast My Vote</button>
+    </form>
+  {% endif %}
+  <p><a href="{{ url_for('ballots') }}">← Back to my ballots</a></p>
+
+{% else %}
+  <h2>My Ballots</h2>
+  <p class="muted">Constituency: <strong>{{ session.get('constituency') }}</strong> (assigned from NADRA, read-only)</p>
+  {% if elections %}
+    <table class="table">
+      <thead>
+        <tr><th>Election</th><th>Type</th><th>Status</th><th>Your Vote</th><th>Action</th></tr>
+      </thead>
+      <tbody>
+      {% for e in elections %}
+        <tr>
+          <td>{{ e.title }}{% if e.mode == 'sepolia' %} <span class="badge badge-active">SEPOLIA</span>{% else %}<span class="badge badge-closed">LOCAL</span>{% endif %}</td>
+          <td>{{ e.ballot_type }}</td>
+          <td><span class="badge badge-{{ e.status }}">{{ e.status|upper }}</span></td>
+          <td>
+            {% if my_votes.get(e.id) %}
+              <a href="{{ url_for('receipt', r=my_votes[e.id]) }}">Receipt</a> &middot; <a href="{{ url_for('badge', election_id=e.id) }}">Badge</a>
+            {% else %}—{% endif %}
+          </td>
+          <td><a class="btn btn-small btn-primary" href="{{ url_for('ballot', election_id=e.id) }}">Open Ballot</a></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="muted">You can vote once per ballot type: one NA vote and one PA vote.</p>
+  {% else %}
+    <p>No elections have been created yet. Please check back later.</p>
+  {% endif %}
+{% endif %}
+{% endblock %}

@@ -1,0 +1,111 @@
+"""Admin-side Reveal & Count orchestration for Sepolia elections.
+
+Pending reveals are stored in voting.db with the candidate selection and
+nonce ENCRYPTED at rest (wallet_service.encrypt_secret). This module
+decrypts them server-side, signs the reveal transaction with the VOTER's
+own wallet, and records the real reveal transaction receipt.
+
+The contract recomputes the commitment, verifies candidate/assembly/
+constituency, and counts each valid reveal exactly once - so calling this
+operation again is safe and never double-counts.
+"""
+from services import election_service, security_log, wallet_service
+import config
+
+
+def list_pending(election_id: int) -> list:
+    from database import voting_db
+    return voting_db.get_pending_reveals(election_id)
+
+
+def reveal_all(election_id: int) -> dict:
+    """Reveal every not-yet-revealed pending vote for an election.
+
+    Returns a summary dict:
+      {"total", "revealed", "failed", "skipped", "rows": [...]}
+    """
+    from database import voting_db
+    from services import voter_service
+
+    election = voting_db.get_election(election_id)
+    svc = election_service.get_web3_service()
+    if not election or config.normalize_mode(election["mode"]) != "sepolia":
+        return {"error": "Not a Sepolia election."}
+    if svc is None:
+        return {"error": "No Web3Service configured."}
+    err = svc.connect_or_none()
+    if err:
+        return {"error": f"Cannot reach contract: {err}"}
+
+    pending = voting_db.get_pending_reveals(election_id, status="committed")
+    summary = {"total": len(pending), "revealed": 0, "failed": 0,
+               "skipped": 0, "rows": []}
+    contract = svc.get_contract(election["contract_address"])
+    for row in pending:
+        # Already revealed on-chain? -> safe retry: skip.
+        wallet = voting_db.get_wallet(row["voter_id"])
+        if not wallet:
+            summary["failed"] += 1
+            summary["rows"].append((row["id"], row["ballot_type"], "no-wallet"))
+            continue
+        try:
+            already = contract.functions.hasVoted(
+                election["onchain_id"], wallet["address"],
+                voter_service._ballot_int(row["ballot_type"])).call()
+        except Exception:
+            already = False
+        if already:
+            voting_db.update_pending_reveal(row["id"], "revealed",
+                                            row["reveal_tx_hash"])
+            summary["skipped"] += 1
+            summary["rows"].append((row["id"], row["ballot_type"], "already"))
+            continue
+        try:
+            secret = wallet_service.decrypt_secret(row["encrypted_secret"])
+            key = wallet_service.get_voter_key(wallet["address"])
+        except Exception as exc:
+            summary["failed"] += 1
+            security_log.log("Blockchain", "reveal_prepare_failed",
+                             f"Could not prepare reveal (row {row['id']}): "
+                             f"{exc}", status="error")
+            summary["rows"].append((row["id"], row["ballot_type"], "decrypt-failed"))
+            continue
+        try:
+            fn = contract.functions.revealVote(
+                election["onchain_id"],
+                voter_service._ballot_int(row["ballot_type"]),
+                secret["candidate_id"],
+                bytes.fromhex(secret["nonce"]))
+            tx = svc.send_transaction(fn, wallet["address"], key)
+            receipt = svc.wait_receipt(tx)
+            if getattr(receipt, "status", 1) != 1:
+                raise RuntimeError("reveal reverted")
+            voting_db.update_pending_reveal(row["id"], "revealed", tx)
+            summary["revealed"] += 1
+            summary["rows"].append((row["id"], row["ballot_type"], "revealed"))
+            security_log.log("Blockchain", "reveal_success",
+                             f"Revealed ballot {row['ballot_type']} "
+                             f"(row {row['id']}).", tx_hash=tx, status="ok")
+        except Exception as exc:
+            voting_db.update_pending_reveal(row["id"], "failed")
+            summary["failed"] += 1
+            security_log.log("Blockchain", "reveal_failed",
+                             f"Reveal failed for row {row['id']}: {exc}",
+                             status="error")
+            summary["rows"].append((row["id"], row["ballot_type"], "failed"))
+    return summary
+
+
+def incomplete_status(election_id: int) -> str:
+    """Plain-language status of unrevealed/failed reveals."""
+    from database import voting_db
+    pending = voting_db.get_pending_reveals(election_id)
+    committed = [r for r in pending if r["status"] == "committed"]
+    failed = [r for r in pending if r["status"] == "failed"]
+    if not pending:
+        return "No commitments to reveal."
+    if not committed and not failed:
+        return "All commitments revealed and counted on-chain."
+    return (f"{len(committed)} unrevealed + {len(failed)} failed reveal(s) "
+            "remain. Run Reveal & Count again, or investigate failures "
+            "before finalizing.")

@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Home - E-Voting System{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>Welcome to the Blockchain Voting System</h1>
+  <p>A simple, transparent demonstration of secure electronic voting with a hash-linked ledger.</p>
+  {% if voter %}
+    <a class="btn btn-primary" href="{{ url_for('ballots') }}">Go to My Ballots</a>
+  {% else %}
+    <a class="btn btn-primary" href="{{ url_for('login') }}">Login to Vote</a>
+    <a class="btn btn-outline" href="{{ url_for('login') }}">Voter Login</a>
+  {% endif %}
+</section>
+
+<section class="cards">
+  <div class="card">
+    <h3>1. Register</h3>
+    <p>Verify your identity against the NADRA demo database. Your age (18+) and constituency are checked automatically.</p>
+  </div>
+  <div class="card">
+    <h3>2. Vote</h3>
+    <p>Once an election is open, vote once in the NA ballot and once in the PA ballot for your own constituency.</p>
+  </div>
+  <div class="card">
+    <h3>3. Verify</h3>
+    <p>Every accepted vote is added to the blockchain ledger and gives you a unique receipt to keep.</p>
+  </div>
+</section>
+
+<section class="info">
+  <h3>How it works</h3>
+  <p>Each accepted vote becomes a block containing the election id, candidate id, a random receipt code, the timestamp and the previous block's hash. Results are tallied only from validated ledger records after an election closes. No personal data (CNIC, name, phone, password) is ever written to the blockchain.</p>
+</section>
+{% endblock %}

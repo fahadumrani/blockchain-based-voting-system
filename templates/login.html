@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% block title %}Login - E-Voting System{% endblock %}
+{% block content %}
+<div class="form-card">
+  <h2>Voter Login &mdash; CNIC + Face</h2>
+  <p class="muted">Apna CNIC likhein, phir camera se apni live photo lein (ya
+     photo file upload karein). Aap ka chehra NADRA record me save photo se
+     milaya jayega &mdash; match honay par hi login hoga. Koi password nahi hai.</p>
+  <form method="POST" enctype="multipart/form-data" id="loginForm">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="cnic">CNIC Number</label>
+    <input type="text" id="cnic" name="cnic" placeholder="42101-1234567-1" maxlength="15" required>
+
+    <label>Live Photo &mdash; Option 1: webcam se lein</label>
+    <div class="scan-wrap" id="scanWrap">
+      <video id="cam" autoplay playsinline style="display:none;width:100%;border-radius:6px;background:#111"></video>
+      <img id="shot" alt="" style="display:none;width:100%;border:1px solid #ccc;border-radius:6px">
+      <div class="scan-overlay" id="scanOverlay" style="display:none">
+        <div class="scan-corner tl"></div><div class="scan-corner tr"></div>
+        <div class="scan-corner bl"></div><div class="scan-corner br"></div>
+        <div class="scan-line"></div>
+        <div class="scan-status" id="scanStatus">Scanning&hellip;</div>
+      </div>
+    </div>
+    <p>
+      <button type="button" class="btn" id="startCam">Start Camera</button>
+      <button type="button" class="btn" id="snap" disabled>Capture Photo</button>
+    </p>
+    <input type="hidden" name="live_photo_data" id="live_photo_data">
+
+    <label for="live_photo_file">Live Photo &mdash; Option 2: photo file upload karein</label>
+    <input type="file" id="live_photo_file" name="live_photo_file" accept="image/*">
+
+    <button type="submit" class="btn btn-primary" id="loginBtn">Login</button>
+  </form>
+  <p class="muted">Voter accounts are created from your NADRA record &mdash; there is no sign-up. If you cannot log in, contact the election office.</p>
+</div>
+<script>
+  const video = document.getElementById('cam');
+  const shot  = document.getElementById('shot');
+  const snap  = document.getElementById('snap');
+  const dataField = document.getElementById('live_photo_data');
+
+  document.getElementById('startCam').addEventListener('click', async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      video.srcObject = stream;
+      video.style.display = 'block';
+      // Capture unlocks only once frames are actually flowing, so an
+      // empty/black frame can never be submitted as the live photo.
+      video.addEventListener('playing', () => { snap.disabled = false; }, { once: true });
+    } catch (e) {
+      alert('Camera nahi khul saki. Neeche file upload wala option use karein.');
+    }
+  });
+
+  snap.addEventListener('click', () => {
+    if (!video.videoWidth) {
+      alert('Camera abhi tayyar nahi - 2 second ruk kar dobara Capture dabayein.');
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext('2d').drawImage(video, 0, 0);
+    const url = canvas.toDataURL('image/jpeg', 0.92);
+    dataField.value = url;
+    shot.src = url;
+    shot.style.display = 'block';
+  });
+
+  // Face-scan animation: a short scan when the photo is captured,
+  // and a full scanning sequence while the server matches the face
+  // against the NADRA record after Login is pressed.
+  const overlay = document.getElementById('scanOverlay');
+  const scanStatus = document.getElementById('scanStatus');
+  const scanWrap = document.getElementById('scanWrap');
+  function showScan(text) {
+    scanWrap.classList.add('scanning');
+    overlay.style.display = 'block';
+    if (text) scanStatus.textContent = text;
+  }
+  function hideScan() {
+    overlay.style.display = 'none';
+    scanWrap.classList.remove('scanning');
+  }
+  snap.addEventListener('click', () => {
+    showScan('Photo captured - face detected');
+    setTimeout(hideScan, 1500);
+  });
+  document.getElementById('loginForm').addEventListener('submit', () => {
+    const steps = ['Scanning facial features...',
+                   'Matching with your NADRA record...',
+                   'Verifying your identity...'];
+    let i = 0;
+    showScan(steps[0]);
+    const btn = document.getElementById('loginBtn');
+    btn.textContent = 'Verifying...';
+    setInterval(() => {
+      i = Math.min(i + 1, steps.length - 1);
+      scanStatus.textContent = steps[i];
+    }, 1600);
+  });
+
+  // CNIC auto-hyphen: the voter types digits only, the hyphens
+  // appear by themselves (54401-5555555-5). The server also
+  // normalizes, so a pasted value in any format still works.
+  const cnicField = document.getElementById('cnic');
+  cnicField.addEventListener('input', () => {
+    const d = cnicField.value.replace(/\D/g, '').slice(0, 13);
+    let out = d.slice(0, 5);
+    if (d.length > 5) out += '-' + d.slice(5, 12);
+    if (d.length > 12) out += '-' + d.slice(12);
+    cnicField.value = out;
+  });
+</script>
+{% endblock %}

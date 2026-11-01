@@ -1,0 +1,7 @@
+{
+  "contract_address": "0x9b0Ec36aeFF26EDB7Ea5A8a94511Ceee09eeFd14",
+  "deployment_tx": "0x2c1d45f8f402e3ae5350c2a1cb1ae483e893e3e1c57ca2dcbe7fb90137c6390a",
+  "owner": "0x9Ed8D4bD5d3E156b05190C8dBD879c9b7dF5BeF4",
+  "chain_id": 11155111,
+  "rpc_url": "https://ethereum-sepolia-rpc.publicnode.com"
+}
