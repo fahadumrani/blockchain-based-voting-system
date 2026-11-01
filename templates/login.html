@@ -42,6 +42,8 @@
       const stream = await navigator.mediaDevices.getUserMedia({ video: true });
       video.srcObject = stream;
       video.style.display = 'block';
+      shot.style.display = 'none';
+      dataField.value = '';
       // Capture unlocks only once frames are actually flowing, so an
       // empty/black frame can never be submitted as the live photo.
       video.addEventListener('playing', () => { snap.disabled = false; }, { once: true });
@@ -63,6 +65,13 @@
     dataField.value = url;
     shot.src = url;
     shot.style.display = 'block';
+    // Sirf captured photo dikhao: camera band karke live video chhupa do,
+    // taake page par aik waqt me do chehray kabhi na dikhein.
+    if (video.srcObject) {
+      video.srcObject.getTracks().forEach(t => t.stop());
+    }
+    video.style.display = 'none';
+    snap.disabled = true;
   });
 
   // Face-scan animation: a short scan when the photo is captured,
