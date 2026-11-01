@@ -189,6 +189,9 @@ def _capture_face_photo(parent):
              bg=APP_BG, font=("Segoe UI", 10, "bold")).pack(pady=(10, 6))
     view = tk.Label(win, bg="black", width=62, height=22)
     view.pack(padx=12)
+    status = tk.Label(win, text="", bg=APP_BG, fg="#b00020",
+                      font=("Segoe UI", 9, "bold"), wraplength=460)
+    status.pack(pady=(6, 0))
     row = tk.Frame(win, bg=APP_BG)
     row.pack(pady=10)
 
@@ -225,6 +228,21 @@ def _capture_face_photo(parent):
             read_ok, frame = cap.read()
         except Exception:
             read_ok, frame = False, None
+        good = bool(read_ok and frame is not None
+                    and getattr(frame, "size", 0)
+                    and float(frame.mean()) > 2.0)
+        if good:
+            state["fails"] = 0
+            if status.cget("text"):
+                status.config(text="")
+        else:
+            state["fails"] = state.get("fails", 0) + 1
+            if state["fails"] == 60:
+                status.config(
+                    text="No picture is coming from the camera. It "
+                         "may be in use by another application. "
+                         "Close that application, then close this "
+                         "window and try again.")
         if read_ok and frame is not None:
             state["frame"] = frame
             try:
