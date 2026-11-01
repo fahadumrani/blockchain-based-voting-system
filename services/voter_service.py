@@ -166,8 +166,9 @@ def login_voter(cnic: str, password: str):
 def login_with_face(cnic: str, live_image_bytes):
     """CNIC + face login for the website (the ONLY website login).
 
-    Steps, in order; every failure is logged to the Security & Log
-    (source "Website"; a raw CNIC is never written to the log):
+    Steps, in order; EVERY attempt - success and failure alike -
+    is logged to the Security & Log (source "Website"; a raw CNIC
+    is never written to the log, only its hash):
       1. The CNIC must exist in the NADRA record.
       2. The citizen must be MIN_VOTER_AGE+ (age from the NADRA DOB).
       3. The NADRA record must carry a photo (on disk, not just a name).
@@ -179,6 +180,9 @@ def login_with_face(cnic: str, live_image_bytes):
     from services import face_service, security_log
     cnic = _normalize_cnic(cnic)
     if not CNIC_PATTERN.match(cnic):
+        security_log.log("Website", "invalid_cnic",
+                         "Face login attempted with an invalid "
+                         "CNIC format.")
         return None, "Invalid CNIC format. Use 42101-1234567-1."
 
     citizen = nadra_db.get_citizen(cnic)
@@ -192,6 +196,9 @@ def login_with_face(cnic: str, live_image_bytes):
     try:
         age = _age_from_dob(citizen["date_of_birth"])
     except (ValueError, TypeError):
+        security_log.log("Website", "face_login_error",
+                         "Face login blocked: the NADRA record has "
+                         "an invalid date of birth.", status="error")
         return None, "NADRA record has an invalid date of birth."
     if age < config.MIN_VOTER_AGE:
         security_log.log("Website", "underage",
@@ -230,6 +237,10 @@ def login_with_face(cnic: str, live_image_bytes):
                       "dobara koshish karein.")
 
     if not live_image_bytes:
+        security_log.log("Website", "face_login_no_live_photo",
+                         "Login attempted without a live camera "
+                         "photo (CNIC hash "
+                         f"{cnic_hash[:12]}).")
         return None, ("Live photo is required \u2014 camera se photo "
                       "lein.")
 
@@ -237,6 +248,10 @@ def login_with_face(cnic: str, live_image_bytes):
         photo_path, live_image_bytes)
     if ok:
         voting_db.clear_login_failures(cnic_hash)
+        security_log.log("Website", "voter_login",
+                         "Voter login successful: the live face "
+                         "matched the NADRA record photo (CNIC hash "
+                         f"{cnic_hash[:12]}).", status="ok")
         return voter, None
     if detail.startswith("not_configured"):
         security_log.log("Website", "face_login_error",
