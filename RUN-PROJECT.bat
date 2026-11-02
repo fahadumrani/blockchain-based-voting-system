@@ -10,10 +10,10 @@ REM                      Blockchain Controls, Reveal & Count,
 REM                      Security & Log)
 REM    START-NADRA.bat  (NADRA Chief Executive)
 REM
-REM  Local Demo mode works fully offline. Sepolia mode needs a
-REM  local .env file (copy .env.example to .env) with the RPC URL,
-REM  Admin wallet key and wallet encryption key, plus a deployed
-REM  contract (DEPLOY-CONTRACT.bat). Never mix the two modes.
+REM  Elections are Sepolia-only (the local demo mode was removed).
+REM  Sepolia needs a local .env file (copy .env.example to .env)
+REM  with the RPC URL, Admin wallet key and wallet encryption
+REM  key, plus a deployed contract (DEPLOY-CONTRACT.bat).
 REM ============================================================
 title Blockchain Voting Prototype V2 - Voter Website
 

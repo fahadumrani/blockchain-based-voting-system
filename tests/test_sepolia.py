@@ -71,10 +71,11 @@ def run_tests():
           c.functions.getCandidate(eid, 1).call()[1] == "Ali Raza")
 
     print("== Voter registration (owner-only, during Setup) ==")
-    c.functions.registerVoter(voter_a, "NA-101", True, False).transact(
-        {"from": owner})
-    c.functions.registerVoter(voter_b, "NA-102", True, False).transact(
-        {"from": owner})
+    _hash = b"\x11" * 32  # stand-in keyed CNIC hash (bytes32)
+    c.functions.registerVoter(voter_a, "NA-101", "", True, False,
+                              _hash).transact({"from": owner})
+    c.functions.registerVoter(voter_b, "NA-102", "", True, False,
+                              _hash).transact({"from": owner})
     check("voter_a NA-eligible / not PA",
           c.functions.isEligible(voter_a, 0).call() and
           not c.functions.isEligible(voter_a, 1).call())

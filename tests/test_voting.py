@@ -1,4 +1,24 @@
-"""Integration tests for the voting system (services layer).
+"""Voter-service tests for the Sepolia-only system.
+
+REWRITTEN in the 2026-11-02 audit fix pass. The old suite tested
+the V1 local ledger (register_voter/login_voter with passwords and
+cast_vote_local) - all of that code was REMOVED with local mode
+(audit items M1/M2), so those checks are gone with their subject.
+What this suite pins now:
+
+  - voter accounts come ONLY from the NADRA sync (no registration,
+    no password column anywhere);
+  - a re-sync refreshes BOTH halqas of an existing voter (M7);
+  - CNIC + face login outcomes, with the keyed CNIC hash recorded
+    on every Security & Log row (H4) and the append-only triggers
+    enforcing it (H5);
+  - the 5-fail / 10-minute lockout;
+  - local-mode creation and voting are refused everywhere.
+
+The end-to-end Sepolia journey (provision, cast, reveal, results)
+is covered by tests/test_dual_ballot_onchain.py and
+tests/test_full_cycle.py. The face engine itself is stubbed here;
+the real DeepFace engine is verified separately.
 
 Run from the project root:  python tests/test_voting.py
 Uses temporary databases so real data is never touched.
@@ -6,6 +26,7 @@ Uses temporary databases so real data is never touched.
 import os
 import sys
 import tempfile
+from datetime import date, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -14,221 +35,188 @@ import config  # noqa: E402
 _tmp = tempfile.mkdtemp(prefix="voting_test_")
 config.NADRA_DB_PATH = os.path.join(_tmp, "test_nadra.db")
 config.VOTING_DB_PATH = os.path.join(_tmp, "test_voting.db")
+config.SECURITY_LOG_PATH = os.path.join(_tmp, "test_security.log")
+config.NADRA_PHOTOS_DIR = os.path.join(_tmp, "nadra_photos")
 
-from database import init_db, nadra_db, voting_db  # noqa: E402
-from services import election_service, results_service  # noqa: E402
-from services import voter_service as vs  # noqa: E402
+from database import nadra_db, voting_db  # noqa: E402
+from services import election_service, face_service, voter_service as vs
 
 PASSED = []
 
 
 def check(name, condition):
     print(f"  [{'PASS' if condition else 'FAIL'}] {name}")
-    PASSED.append(condition)
+    PASSED.append(bool(condition))
     assert condition, name
 
 
-def _seed_test_elections():
-    """Create the NA/PA elections + candidates these tests vote on.
+def main():
+    print("Voter-service checks (Sepolia-only, NADRA-driven):")
+    nadra_db.init_db()
+    voting_db.init_db()
 
-    init_db no longer seeds local test elections (removed 2026-10-30),
-    so this suite sets up its own fixtures explicitly. Candidate order
-    matters: the voting tests below reference ids 1-4.
-    """
-    voting_db.create_election("National Assembly Election 2026 (Test)", "NA")
-    voting_db.create_election("Provincial Assembly Election 2026 (Test)", "PA")
-    elections = voting_db.get_elections()
-    na = next(e for e in elections if e["ballot_type"] == "NA")
-    pa = next(e for e in elections if e["ballot_type"] == "PA")
-    seed = [
-        (na["id"], "Ali Raza", "Progressive Party", "Rocket", "NA-262"),
-        (na["id"], "Fatima Khan", "Unity Alliance", "Star", "NA-262"),
-        (na["id"], "Hassan Ahmed", "People's Front", "Eagle", "NA-263"),
-        (pa["id"], "Bilal Sheikh", "Progressive Party", "Rocket", "PB-51"),
-        (pa["id"], "Sana Tariq", "Unity Alliance", "Star", "PB-51"),
-    ]
-    for election_id, name, party, symbol, constituency in seed:
-        voting_db.add_candidate(election_id, name, party, symbol,
-                                constituency)
+    today = date.today()
+    dob_18 = (today - timedelta(days=18 * 365 + 5)).isoformat()
+    ok, _ = nadra_db.add_citizen("54401-6123456-1", "Ghulam Mustafa",
+                                 "1988-02-14", "0316-2541111", "NA-254",
+                                 "PB-13")
+    assert ok
+    ok, _ = nadra_db.add_citizen("54401-6234567-2", "Sakina Bibi",
+                                 dob_18, "0317-2542222", "NA-262")
+    assert ok
+    ok, _ = nadra_db.add_citizen("54401-6999999-9", "Young Citizen",
+                                 "2015-01-01", "0316-9999999", "NA-254")
+    assert ok
 
+    # --- accounts come from the NADRA sync only ---
+    created, skipped, _existing = vs.sync_voters_from_nadra()
+    check("sync creates accounts for adult citizens only",
+          created == 2 and skipped == 1)
+    voter = voting_db.get_voter_by_cnic_hash(
+        nadra_db.hash_cnic("54401-6123456-1"))
+    check("the synced voter carries both halqas",
+          voter["constituency"] == "NA-254"
+          and voter["provincial_constituency"] == "PB-13")
+    cols = [r[1] for r in voting_db.get_connection().execute(
+        "PRAGMA table_info(voters)")]
+    check("the voters table has NO password column (M2)",
+          "password" not in cols)
+    check("no password helpers remain in the service layer",
+          not hasattr(vs, "register_voter")
+          and not hasattr(vs, "login_voter")
+          and not hasattr(voting_db, "verify_password"))
 
-def run_tests():
-    init_db.init_all()
-    _seed_test_elections()
-    _test_registration()
-    voter = _test_login()
-    na, pa = _test_voting(voter)
-    _test_blockchain()
-    _test_results(na)
-    _test_stats(na)
-    _test_nadra_crud()
-    _test_mode_normalization()
-    _test_persistence()
-    return voter
+    # --- re-sync refreshes BOTH halqas (M7) ---
+    row = nadra_db.get_citizen("54401-6123456-1")
+    nadra_db.update_citizen(row["id"], "54401-6123456-1",
+                            "Ghulam Mustafa", "1988-02-14",
+                            "0316-2541111", "NA-255", "PB-14")
+    vs.sync_voters_from_nadra()
+    voter = voting_db.get_voter_by_cnic_hash(
+        nadra_db.hash_cnic("54401-6123456-1"))
+    check("re-sync refreshes the NA halqa AND the provincial halqa",
+          voter["constituency"] == "NA-255"
+          and voter["provincial_constituency"] == "PB-14")
+    nadra_db.update_citizen(row["id"], "54401-6123456-1",
+                            "Ghulam Mustafa", "1988-02-14",
+                            "0316-2541111", "NA-254", "PB-13")
+    vs.sync_voters_from_nadra()
 
+    # --- halqa per ballot ---
+    check("NA ballot uses the NA halqa",
+          vs.halqa_for_ballot("NA-254", "PB-13", "NA") == "NA-254")
+    check("PA ballot uses the provincial halqa",
+          vs.halqa_for_ballot("NA-254", "PB-13", "PA") == "PB-13")
+    check("PA ballot without a subai halqa is NO-HALQA",
+          vs.halqa_for_ballot("NA-262", "", "PA") == "NO-HALQA")
 
-def _test_registration():
-    print("== Voter registration ==")
-    ok, msg = vs.register_voter("54401-8989898-1", "pass123", "pass123")
-    check("underage voter rejected", not ok and "Ineligible" in msg)
-    ok, msg = vs.register_voter("99999-9999999-9", "pass123", "pass123")
-    check("unknown CNIC rejected", not ok and "no NADRA record" in msg)
-    ok, msg = vs.register_voter("123", "pass123", "pass123")
-    check("bad CNIC format rejected", not ok and "format" in msg.lower())
-    ok, msg = vs.register_voter("54401-1111111-1", "pass123", "pass123")
-    check("valid voter registered", ok and "NA-262" in msg)
-    ok, msg = vs.register_voter("54401-1111111-1", "pass123", "pass123")
-    check("duplicate registration rejected", not ok)
+    # --- face login outcomes (engine stubbed) ---
+    citizen = nadra_db.get_citizen("54401-6123456-1")
+    src = os.path.join(_tmp, "photo.jpg")
+    with open(src, "wb") as fh:
+        fh.write(b"\xff\xd8\xff\xd9")
+    ok_photo, _ = nadra_db.attach_photo(citizen["id"], src)
+    check("NADRA photo attached for login tests", ok_photo)
 
+    orig_verify = face_service.verify_against_nadra_photo
+    try:
+        face_service.verify_against_nadra_photo = (
+            lambda p, d: (True, "match:distance=0.1000"))
+        v, err = vs.login_with_face("54401-6123456-1", b"live-bytes")
+        check("a matching face logs the voter in",
+              v is not None and err is None)
 
-def _test_login():
-    print("== Login ==")
-    voter, err = vs.login_voter("54401-1111111-1", "pass123")
-    check("login works", voter is not None and err is None)
-    _, err = vs.login_voter("54401-1111111-1", "wrongpass")
-    check("wrong password rejected", err == "Incorrect password.")
-    return voter
+        face_service.verify_against_nadra_photo = (
+            lambda p, d: (False, "no_match:distance=0.9000"))
+        v, err = vs.login_with_face("5440161234561", b"live-bytes")
+        check("a stranger's face is denied (hyphen-less CNIC works)",
+              v is None and "did not match" in err)
 
+        v, err = vs.login_with_face("54401-0000000-0", b"live-bytes")
+        check("an unknown CNIC gets the NADRA-office message",
+              v is None and "not found in the NADRA record" in err)
+        v, err = vs.login_with_face("123", b"live-bytes")
+        check("a malformed CNIC is refused by format",
+              v is None and "Invalid CNIC format" in err)
+        v, err = vs.login_with_face("54401-6999999-9", b"live-bytes")
+        check("an under-18 citizen is blocked as ineligible",
+              v is None and "Ineligible" in err)
+        v, err = vs.login_with_face("54401-6123456-1", None)
+        check("login without a live photo is refused",
+              v is None and "live photograph is required" in err)
+    finally:
+        face_service.verify_against_nadra_photo = orig_verify
 
-def _test_voting(voter):
-    print("== Constituency isolation ==")
-    na = next(e for e in voting_db.get_elections()
-              if e["ballot_type"] == "NA")
-    pa = next(e for e in voting_db.get_elections()
-              if e["ballot_type"] == "PA")
-    cands = voting_db.get_candidates(na["id"], voter["constituency"])
-    check("voter sees only own-constituency candidates",
-          {c["name"] for c in cands} == {"Ali Raza", "Fatima Khan"})
-    ok, msg, _ = vs.cast_vote(voter["id"], voter["constituency"],
-                              na["id"], 3)  # Hassan is NA-263
-    check("cannot vote outside constituency", not ok)
+    # --- H4: every login event carries the keyed CNIC hash ---
+    h = nadra_db.hash_cnic("54401-6123456-1")
+    rows = voting_db.get_security_log(500)
+    by_event = {}
+    for r in rows:
+        by_event.setdefault(r["event"], r)
+    check("success log row carries the CNIC hash",
+          by_event["voter_login"]["cnic_hash"] == h)
+    check("no-match log row carries the CNIC hash",
+          by_event["face_login_no_match"]["cnic_hash"] == h)
+    check("no-live-photo log row carries the CNIC hash",
+          by_event["face_login_no_live_photo"]["cnic_hash"] == h)
+    check("underage log row carries the CNIC hash",
+          by_event["underage"]["cnic_hash"]
+          == nadra_db.hash_cnic("54401-6999999-9"))
+    invalid_hashes = {r["cnic_hash"] for r in rows
+                      if r["event"] == "invalid_cnic"}
+    check("invalid-CNIC log rows carry the hash of the typed CNIC",
+          nadra_db.hash_cnic("54401-0000000-0") in invalid_hashes
+          and nadra_db.hash_cnic("123") in invalid_hashes)
 
-    print("== Voting lifecycle ==")
-    ok, msg, _ = vs.cast_vote(voter["id"], voter["constituency"],
-                              na["id"], 1)
-    check("vote on pending election rejected", not ok and "not open" in msg)
-    election_service.start_election(na["id"])
-    ok, msg, receipt = vs.cast_vote(voter["id"], voter["constituency"],
-                                    na["id"], 1)
-    check("accepted vote returns receipt",
-          ok and receipt and receipt.startswith("RCP-"))
-    ok, msg, _ = vs.cast_vote(voter["id"], voter["constituency"],
-                              na["id"], 2)
-    check("duplicate vote rejected", not ok and "already voted" in msg)
+    # --- H5: the log cannot be edited or deleted ---
+    import sqlite3
+    blocked = 0
+    with voting_db.get_connection() as conn:
+        for sql in ("UPDATE security_log SET message='x'",
+                    "DELETE FROM security_log"):
+            try:
+                conn.execute(sql)
+                conn.commit()
+            except sqlite3.Error:
+                blocked += 1
+                conn.rollback()
+    check("security_log UPDATE and DELETE are blocked by triggers",
+          blocked == 2)
 
-    # One vote per ballot type: NA-262 voter must NOT vote in PA...
-    ok, msg, _ = vs.cast_vote(voter["id"], voter["constituency"],
-                              pa["id"], 4)  # Bilal is PB-51
-    check("PA vote blocked for NA-262 voter", not ok)
-    # ...but a PB-51 voter CAN vote in the PA ballot.
-    ok, _ = vs.register_voter("54602-5656565-7", "pass123", "pass123")
-    voter_pa, _ = vs.login_voter("54602-5656565-7", "pass123")
-    election_service.start_election(pa["id"])
-    ok, msg, _ = vs.cast_vote(voter_pa["id"], voter_pa["constituency"],
-                              pa["id"], 4)
-    check("PB-51 voter can vote in PA ballot", ok)
-    return na, pa
+    # --- lockout: 5 failed matches lock the CNIC ---
+    sakina = nadra_db.get_citizen("54401-6234567-2")
+    nadra_db.attach_photo(sakina["id"], src)
+    try:
+        face_service.verify_against_nadra_photo = (
+            lambda p, d: (False, "no_match:distance=0.9000"))
+        for _i in range(5):
+            vs.login_with_face("54401-6234567-2", b"live-bytes")
+        v, err = vs.login_with_face("54401-6234567-2", b"live-bytes")
+        check("after 5 failed matches the CNIC is locked",
+              v is None and "locked" in err)
+    finally:
+        face_service.verify_against_nadra_photo = orig_verify
+        voting_db.clear_login_failures(
+            nadra_db.hash_cnic("54401-6234567-2"))
 
+    # --- local mode is refused everywhere (M1) ---
+    ok, _m = voting_db.create_election("Legacy", "NA", mode="local")
+    check("the storage layer refuses local elections", not ok)
+    ok, _m = election_service.create_election("Legacy", "NA", "local")
+    check("the service layer refuses local elections", not ok)
+    with voting_db.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO elections (title, ballot_type, mode)"
+            " VALUES ('Old Local', 'NA', 'local')")
+        conn.commit()
+    legacy = next(e for e in voting_db.get_elections()
+                  if e["title"] == "Old Local")
+    ok, msg, _x = vs.cast_vote(voter["id"], "NA-254", legacy["id"], 1)
+    check("voting in a legacy local election is refused",
+          not ok and "removed local mode" in msg)
 
-def _test_blockchain():
-    print("== Blockchain ledger ==")
-    import blockchain
-    blocks = voting_db.get_ledger_blocks()
-    check("each vote created a ledger block", len(blocks) == 2)
-    valid, error = blockchain.validate_chain(blocks)
-    check("ledger validates", valid and error is None)
-    tampered = [dict(b) for b in blocks]
-    tampered[0]["block_hash"] = "0" * 64
-    valid, error = blockchain.validate_chain(tampered)
-    check("tampered block detected", not valid and "hash mismatch" in error)
-    broken = [dict(b) for b in blocks]
-    broken[1]["previous_hash"] = "f" * 64
-    valid, error = blockchain.validate_chain(broken)
-    check("broken hash link detected", not valid and "previous-hash" in error)
-    blob = repr(blocks)
-    check("no raw CNIC on ledger", "5440111111" not in blob)
-    check("no plaintext password on ledger", "pass123" not in blob)
-    ok, _msg = election_service.verify_blockchain()
-    check("admin verify passes on real ledger", ok)
-
-
-def _test_results(na):
-    print("== Results ==")
-    check("results hidden while active",
-          not results_service.results_visible(na["id"]))
-    election_service.stop_election(na["id"])
-    check("votes blocked after close", vs.cast_vote(
-        1, "NA-262", na["id"], 2)[0] is False)
-    ok, res = results_service.results_for_election(na["id"])
-    check("results visible after close", ok and res["closed"])
-    check("result total matches ledger votes", res["total"] == 1)
-    check("tallied counts match ledger", res["rows"][0][4] +
-          res["rows"][1][4] == res["total"] == 1)
-
-
-def _test_stats(na):
-    print("== Statistics ==")
-    stats = election_service.election_stats(na["id"])
-    check("stats computed", stats["total_votes"] == 1 and
-          stats["eligible"] == 1 and stats["turnout_percent"] == 100.0)
-
-
-def _test_nadra_crud():
-    print("== NADRA CRUD ==")
-    ok, _ = nadra_db.add_citizen("42401-8888888-8", "Test Person",
-                                 "1990-02-02", "0311-8888888", "NA-103")
-    check("nadra add works", ok)
-    check("new citizen visible for verification",
-          nadra_db.get_citizen("42401-8888888-8") is not None)
-    cit = nadra_db.get_citizen("42401-8888888-8")
-    ok, _ = nadra_db.update_citizen(cit["id"], "42401-8888888-8",
-                                    "Test Person Edited", "1990-02-02",
-                                    "0311-8888889", "NA-104")
-    check("nadra edit works", ok)
-    check("edit persisted", nadra_db.get_citizen(
-        "42401-8888888-8")["full_name"] == "Test Person Edited")
-    ok, _ = nadra_db.delete_citizen(cit["id"])
-    check("nadra delete works",
-          ok and nadra_db.get_citizen("42401-8888888-8") is None)
-    ok, msg = nadra_db.add_citizen("54401-1111111-1", "Dup", "1990-01-01",
-                                   "0300-0000000", "NA-262")
-    check("duplicate CNIC rejected", not ok and "already exists" in msg)
-
-
-def _test_mode_normalization():
-    print("== Mode normalization (V2 fix) ==")
-    # The Admin UI's combobox supplies exactly "Sepolia" (capital S); the
-    # election must be created and stored with the canonical 'sepolia'.
-    ok, msg = voting_db.create_election(
-        "Mode Case NA (Sepolia UI string)", "NA", "Sepolia", 1,
-        "0x" + "ab" * 20)
-    stored = next((e["mode"] for e in voting_db.get_elections()
-                   if e["title"] == "Mode Case NA (Sepolia UI string)"), None)
-    check("UI 'Sepolia' string stores mode 'sepolia'",
-          ok and "created" in msg.lower() and stored == "sepolia")
-    # Cleanup so this V2 helper election never affects other sections.
-    row = next((e for e in voting_db.get_elections()
-                if e["title"] == "Mode Case NA (Sepolia UI string)"), None)
-    if row:
-        with voting_db.get_connection() as conn:
-            conn.execute("DELETE FROM elections WHERE id=?", (row["id"],))
-
-
-def _test_persistence():
-    print("== Persistence (reopen connections) ==")
-    check("data persists after reopen",
-          nadra_db.get_citizen("54401-1111111-1") is not None and
-          voting_db.get_voter_by_cnic_hash(
-              nadra_db.hash_cnic("54401-1111111-1")) is not None)
+    print(f"\nAll {len(PASSED)} voter-service checks passed.")
 
 
 if __name__ == "__main__":
-    try:
-        run_tests()
-        print(f"\nAll {len(PASSED)} checks passed.")
-    finally:
-        for path in (config.NADRA_DB_PATH, config.VOTING_DB_PATH):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+    main()

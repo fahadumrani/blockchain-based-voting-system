@@ -3,8 +3,10 @@
 The administrator asked for Admin access by face, exactly like the
 NADRA application (2026-10-31): the password login (admin/admin123)
 is removed; the live face is matched against the NADRA officer
-photograph, with a one-time enrollment on a fresh database and the
-same precise failure reasons as the NADRA login.
+photograph, with the same precise failure reasons as the NADRA
+login. Enrollment is NOT part of this app (audit fix H8): it happens
+in the NADRA application only, and the Admin app can never create
+or overwrite the officer photograph.
 
 Run from the project root:
     xvfb-run -a python tests/test_admin_face_login.py
@@ -96,26 +98,35 @@ def main():
     ad.face_service.verify_against_nadra_photo = fake_verify
     ad._capture_face_photo = lambda parent: b"\xff\xd8\xff\xd9"
 
-    # --- fresh database: setup (enrollment) mode ---
+    # --- fresh database: no officer enrolled yet (H8) ---
     check("no officer photo exists yet",
           nadra_db.officer_photo_abspath() is None)
+    check("the officer table is empty", nadra_db.get_officer() is None)
     login = ad.AdminLogin()
     login.withdraw()
-    check("login window opens in setup mode", login._setup_mode is True)
-    check("setup button is offered",
-          "Record Officer Photograph (Setup)" in button_texts(login))
+    check("login window notes the missing enrollment",
+          login._setup_mode is True)
+    check("no enrollment button is offered in the Admin app",
+          "Record Officer Photograph (Setup)" not in button_texts(login))
     check("there is no username/password field any more",
           not hasattr(login, "user") and not hasattr(login, "pwd"))
-
-    # --- enrollment: capture, save, auto-verify, app opens ---
     login._face_button()
-    check("enrollment saved the officer photograph",
-          nadra_db.officer_photo_abspath() is not None)
-    check("enrollment auto-verified and opened the Admin app",
-          DummyApp.built == 1)
-    check("setup completed message was shown",
-          "Setup Complete" in box.texts())
-    # (the login window destroyed itself when opening the app)
+    check("the button explains enrollment happens in the NADRA app",
+          "NADRA" in box.texts())
+    check("the Admin app did NOT enroll or open",
+          nadra_db.officer_photo_abspath() is None
+          and DummyApp.built == 0)
+    login.destroy()
+    box.calls.clear()
+
+    # --- enrollment happens on the NADRA side (what the NADRA app
+    # does): the officer row + photo appear without the Admin app ---
+    _src = os.path.join(_tmp, "officer_src.jpg")
+    with open(_src, "wb") as fh:
+        fh.write(b"\xff\xd8\xff\xd9")
+    _ok_enroll, _msg_enroll = nadra_db.attach_officer_photo(_src)
+    check("NADRA-side enrollment saved the officer photograph",
+          _ok_enroll and nadra_db.officer_photo_abspath() is not None)
 
     # --- normal mode: match opens, stranger refused ---
     box.calls.clear()

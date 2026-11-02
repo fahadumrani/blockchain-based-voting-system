@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Test-only keys, set BEFORE importing config so a local .env can never
 # override them (real environment variables win in config._load_dotenv).
 # VOTING_ADMIN_KEY is the eth-tester account-0 key (address 0x7E5F...95Bdf).
-os.environ["VOTING_KEY"] = "test-fixes-secret"
+os.environ["VOTING_KEY"] = "test-fixes-secret-0123456789abcde"
 os.environ["VOTING_ADMIN_KEY"] = "0x" + "00" * 31 + "01"
 
 import config  # noqa: E402
@@ -118,15 +118,16 @@ def run_tests():
     check("on-chain candidate count is 1",
           es.get_onchain_candidate_count(svc, election) == 1)
 
-    voting_db.create_voter(_h("111"), "NA-101", "x")
-    voting_db.create_voter(_h("222"), "NA-101", "x")
+    voting_db.create_voter(_h("111"), "NA-101")
+    voting_db.create_voter(_h("222"), "NA-101")
     v1 = voting_db.get_voter_by_cnic_hash(_h("111"))
     v2 = voting_db.get_voter_by_cnic_hash(_h("222"))
 
     ok_p, res_p = wallet_service.provision_wallet(svc, election, v1["id"])
     check("provision happy path returns ok", ok_p)
     w = voting_db.get_wallet(v1["id"])
-    check("wallet status is funded", w["status"] == "funded")
+    check("wallet status is registered (funded AND registered)",
+          w["status"] == "registered")
     check("funding tx hash stored", bool(w["funding_tx_hash"]))
     check("voter wallet balance equals the funding amount",
           w3.eth.get_balance(w["address"]) == config.VOTER_FUNDING_WEI)
@@ -145,7 +146,7 @@ def run_tests():
     # Registration must retry past a one-off RPC failure (live bug:
     # Voter 1 funded but a single failed registration locked the
     # voter out forever once voting started).
-    voting_db.create_voter(_h("333"), "NA-101", "x")
+    voting_db.create_voter(_h("333"), "NA-101")
     v3 = voting_db.get_voter_by_cnic_hash(_h("333"))
     orig_send = svc.send_transaction
     flaky_state = {"failed": False}
@@ -165,6 +166,12 @@ def run_tests():
     check("registration retries past a one-off RPC failure",
           ok_f and flaky_state["failed"]
           and contract.functions.isRegistered(w3rd["address"]).call())
+
+    # Start Voting now refuses while any eligible voter is
+    # unregistered (audit fix), so provision v2 first.
+    ok_p2, _res_p2 = wallet_service.provision_wallet(svc, election,
+                                                     v2["id"])
+    check("second voter provisioned before Start", ok_p2)
 
     print("== Website Sepolia vote (lazy service + on-chain commit) ==")
     ok_s, msg_s = es.start_election(election["id"])
@@ -188,14 +195,16 @@ def run_tests():
               election["onchain_id"], w["address"], 0).call())
 
     from eth_account import Account
+    voting_db.create_voter(_h("444"), "NA-101")
+    v4 = voting_db.get_voter_by_cnic_hash(_h("444"))
     os.environ["VOTING_ADMIN_KEY"] = Account.create().key.hex()
     try:
-        ok_l, res_l = wallet_service.provision_wallet(svc, election, v2["id"])
+        ok_l, res_l = wallet_service.provision_wallet(svc, election, v4["id"])
     finally:
         os.environ["VOTING_ADMIN_KEY"] = "0x" + "00" * 31 + "01"
     check("low admin balance stops provisioning", not ok_l)
     check("wallet marked funding_failed",
-          voting_db.get_wallet(v2["id"])["status"] == "funding_failed")
+          voting_db.get_wallet(v4["id"])["status"] == "funding_failed")
     events = [r["event"] for r in voting_db.get_security_log(200)]
     check("low-balance stop is written to Security & Log",
           "wallet_balance_too_low" in events)

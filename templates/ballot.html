@@ -3,14 +3,14 @@
 {% block content %}
 {% if election %}
   <h2>{{ election.title }} <span class="badge badge-{{ election.status }}">{{ election.status|upper }}</span></h2>
-  <p class="muted">Ballot type: <strong>{{ election.ballot_type }}</strong> &middot; Your constituency: <strong>{{ session.get('constituency') }}</strong></p>
+  <p class="muted">Ballot type: <strong>{{ election.ballot_type }}</strong> &middot; Your constituency: <strong>{{ ballot_constituency }}</strong></p>
 
   {% if already_voted %}
     <div class="alert alert-info">You have already cast your vote in this ballot.</div>
   {% elif election.status != 'active' %}
     <div class="alert alert-error">This election is not open for voting (status: {{ election.status }}).</div>
   {% elif not candidates %}
-    <div class="alert alert-error">There are no candidates in your constituency ({{ session.get('constituency') }}) for this election.</div>
+    <div class="alert alert-error">There are no candidates in your constituency ({{ ballot_constituency }}) for this election.</div>
   {% else %}
     <form method="POST" action="{{ url_for('vote', election_id=election.id) }}" onsubmit="return confirmVote(this)">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

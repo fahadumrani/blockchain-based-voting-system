@@ -39,26 +39,42 @@ def init_all() -> None:
     # existed (idempotent; also ensured at runtime by get_citizen).
     nadra_db.ensure_photo_column()
     voting_db.init_db()
-    # Migrate any elections table that was created before V2 added
-    # mode / contract_address / onchain_id / create_tx_hash columns.
-    with voting_db.get_connection() as conn:
-        voting_db._migrate_add_missing_columns(conn)
-        conn.commit()
-
-    # V2b: Add candidates.add_tx_hash (stores on-chain addCandidate tx)
-    with voting_db.get_connection() as conn:
-        cand_cols = [r[1] for r in conn.execute(
-            "PRAGMA table_info(candidates)")]
-        if "add_tx_hash" not in cand_cols:
-            conn.execute(
-                "ALTER TABLE candidates ADD COLUMN add_tx_hash TEXT DEFAULT ''")
-        conn.commit()
+    # All voting.db migrations (columns, table rebuilds, append-only
+    # triggers, candidates.add_tx_hash) live in ONE place now:
+    # voting_db.migrate(), which init_db() already ran. (Audit L5.)
+    _migrate_voter_hashes_to_hmac()
 
     # Seed NADRA sample citizens only if the table is empty.
     if not nadra_db.get_all_citizens():
         for cnic, name, dob, mobile, constituency, prov in SAMPLE_CITIZENS:
             nadra_db.add_citizen(cnic, name, dob, mobile, constituency, prov)
 
+
+
+def _migrate_voter_hashes_to_hmac() -> None:
+    """H6 migration: voter rows created before the keyed hash store
+    UNSALTED SHA-256 CNIC hashes. Rebuild them to the keyed HMAC via
+    the NADRA citizens (the only place raw CNICs exist). Idempotent:
+    once migrated, the old hashes no longer match any row."""
+    import hashlib
+    mapping = {}
+    for citizen in nadra_db.get_all_citizens():
+        old = hashlib.sha256(
+            citizen["cnic"].encode("utf-8")).hexdigest()
+        new = nadra_db.hash_cnic(citizen["cnic"])
+        if old != new:
+            mapping[old] = new
+    if not mapping:
+        return
+    with voting_db.get_connection() as conn:
+        for old, new in mapping.items():
+            conn.execute(
+                "UPDATE voters SET cnic_hash=? WHERE cnic_hash=?",
+                (new, old))
+            conn.execute(
+                "UPDATE login_attempts SET cnic_hash=?"
+                " WHERE cnic_hash=?", (new, old))
+        conn.commit()
 
 
 if __name__ == "__main__":

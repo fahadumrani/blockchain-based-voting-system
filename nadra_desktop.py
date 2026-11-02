@@ -13,13 +13,14 @@ import sys
 import os
 import tempfile
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config
 from database import nadra_db, init_db
 from services import face_service
+from services import security_log as _sl
 
 # Warm earthy palette - visually distinct from the voter website (teal)
 # and from the Admin app (navy).
@@ -154,12 +155,22 @@ def _capture_face_photo(parent):
                 encoded, buf = cv2.imencode(".png", shown)
                 if encoded:
                     photo = tk.PhotoImage(
+                        master=win,
                         data=base64.b64encode(buf.tobytes())
                         .decode("ascii"))
                     view.configure(image=photo, width=480, height=360)
                     view.image = photo
-            except Exception:
-                pass
+            except Exception as exc:
+                if not state.get("display_warned"):
+                    state["display_warned"] = True
+                    print(f"[camera] preview display failed: {exc}")
+                    try:
+                        status.config(
+                            text="The live preview could not be "
+                                 "shown, but the camera is working - "
+                                 "press Capture Photo to continue.")
+                    except Exception:
+                        pass
         try:
             win.after(30, _tick)
         except tk.TclError:
@@ -251,6 +262,48 @@ def _photo_image_from_bytes(data, width=110, height=135):
         return None
 
 
+def _prompt_new_recovery_code(parent) -> bool:
+    """Ask the officer to choose a recovery code, entered twice
+    (audit-4 fix 3).
+
+    The dialogs explain the one thing the officer must understand:
+    the code is used ONLY to restore a lost officer photograph -
+    it is not a login password (login stays face-only) - and it
+    should be kept written down somewhere safe. The code is stored
+    only as a salted hash (nadra_db.set_officer_recovery_code).
+    Returns True when a code was set; False when the officer
+    cancelled (no code set by this call).
+    """
+    while True:
+        code = simpledialog.askstring(
+            "Recovery Code",
+            "Choose a recovery code (at least 8 characters).\n\n"
+            "It is used ONLY if your officer photograph is ever "
+            "lost, so the photograph can be restored. It is NOT a "
+            "login password - login stays face-only. Keep it "
+            "written down somewhere safe.",
+            show="*", parent=parent)
+        if code is None:
+            return False
+        again = simpledialog.askstring(
+            "Recovery Code", "Enter the recovery code again to "
+            "confirm:", show="*", parent=parent)
+        if again is None:
+            return False
+        if code != again:
+            messagebox.showerror(
+                "Recovery Code",
+                "The two entries do not match. Please try again.",
+                parent=parent)
+            continue
+        ok, msg = nadra_db.set_officer_recovery_code(code)
+        if not ok:
+            messagebox.showerror("Recovery Code", msg,
+                                 parent=parent)
+            continue
+        return True
+
+
 class NadraLogin(tk.Tk):
     """Face-only login window: the officer's face IS the credential.
 
@@ -258,10 +311,23 @@ class NadraLogin(tk.Tk):
     decision, 2026-10-31 - same rule as the voter website). The one
     officer photo lives in the NADRA database (nadra_officer row).
 
-    First-run bootstrap: when no officer photo exists yet, the window
-    switches to SETUP mode and offers one-time enrollment (record the
-    photo, then verify against it). Without that, a fresh database
-    could never be opened at all - there is no other way in.
+    First-run bootstrap: while the officer TABLE is empty (audit
+    fix H8 - a persistent marker, not merely a missing photo file),
+    the window switches to SETUP mode and offers one-time enrollment
+    (record the photo, then verify against it). Once an officer row
+    exists, enrollment can never reopen from a deleted photo file.
+
+    Recovery (audit-3 fix 8): when the officer row EXISTS but its
+    photograph file is missing, face login can never pass - so the
+    window offers a guarded 'Recover Officer Photo' path instead
+    (officer CNIC must match the record + a fresh live capture; the
+    attempt is written to the Security & Log either way).
+
+    Recovery code (audit-4 fix 3): enrollment also asks the officer
+    to set a recovery code (stored only as a hash). When a code is
+    set, recovery requires it as well as the CNIC; legacy records
+    without a code recover once with the CNIC alone and must set a
+    code before continuing. The code is never a login credential.
     """
 
     def __init__(self):
@@ -273,7 +339,10 @@ class NadraLogin(tk.Tk):
         tk.Label(self, text="NADRA Citizen Data Management",
                  font=("Segoe UI", 13, "bold"), fg="white", bg=HEADER_BG,
                  pady=10).pack(fill="x")
-        self._setup_mode = nadra_db.officer_photo_abspath() is None
+        self._setup_mode = nadra_db.get_officer() is None
+        self._recovery_mode = (
+            not self._setup_mode
+            and nadra_db.officer_photo_abspath() is None)
         if self._setup_mode:
             tk.Label(self, bg=APP_BG, wraplength=320, justify="center",
                      text="First-time setup: no photograph has been "
@@ -282,6 +351,15 @@ class NadraLogin(tk.Tk):
                           "access to this application will thereafter "
                           "be granted by face recognition.").pack(pady=(16, 4))
             text = "Record Officer Photograph (Setup)"
+        elif self._recovery_mode:
+            tk.Label(self, bg=APP_BG, wraplength=320, justify="center",
+                     text="The officer's photograph file is missing, "
+                          "so face login cannot be completed. Use the "
+                          "recovery option below: it asks for the "
+                          "officer's CNIC, the recovery code (when "
+                          "one is set) and a fresh live photograph, "
+                          "and the attempt is recorded.").pack(pady=(16, 4))
+            text = "Log In with Face Recognition"
         else:
             tk.Label(self, bg=APP_BG, wraplength=320, justify="center",
                      text="Access to this application is granted "
@@ -291,6 +369,33 @@ class NadraLogin(tk.Tk):
             text = "Log In with Face Recognition"
         tk.Button(self, text=text, bg=BTN_BG, fg="white", width=32,
                   command=self._face_button).pack(pady=12)
+        if self._recovery_mode:
+            self.geometry("360x340")
+            tk.Label(self, bg=APP_BG, wraplength=320, justify="center",
+                     text="Officer CNIC (only for photograph "
+                          "recovery):").pack()
+            self._recovery_cnic = tk.Entry(self, width=24,
+                                           justify="center")
+            self._recovery_cnic.pack(pady=4)
+            if nadra_db.officer_recovery_code_is_set():
+                self.geometry("360x400")
+                tk.Label(self, bg=APP_BG, wraplength=320,
+                         justify="center",
+                         text="Officer Recovery Code (required):"
+                         ).pack()
+                self._recovery_code = tk.Entry(self, width=24,
+                                               justify="center",
+                                               show="*")
+                self._recovery_code.pack(pady=4)
+            else:
+                tk.Label(self, bg=APP_BG, wraplength=320,
+                         justify="center",
+                         text="No recovery code is set yet: after "
+                              "this recovery you will be asked to "
+                              "set one.").pack(pady=2)
+            tk.Button(self, text="Recover Officer Photo", bg=BTN_BG,
+                      fg="white", width=32,
+                      command=self._recover_officer_photo).pack(pady=6)
 
     def _open_main_app(self):
         """The one success path into the app (a face match)."""
@@ -335,12 +440,97 @@ class NadraLogin(tk.Tk):
                 "Setup",
                 "The photograph could not be recorded. Please try again.")
             return
+        # Audit-4 fix 3: enrollment also asks the officer to set
+        # the recovery code (used ONLY if this photograph is ever
+        # lost). Skipping it is possible here - the legacy CNIC-only
+        # recovery then stays in force, loudly logged - and the
+        # code can be set later from the main app after face login.
+        if _prompt_new_recovery_code(self):
+            messagebox.showinfo(
+                "Recovery Code Set",
+                "Your recovery code has been recorded. Keep it "
+                "written down somewhere safe - it is the only way "
+                "to restore your photograph if the file is ever "
+                "lost.")
+        else:
+            messagebox.showwarning(
+                "No Recovery Code",
+                "No recovery code was set. You can set one later "
+                "from the main window (Set / Change Recovery Code) "
+                "after logging in with your face.")
         messagebox.showinfo(
             "Setup Complete",
             "The officer's photograph has been recorded successfully. "
             "Your face will now be verified once to confirm the "
             "enrollment.")
         self._setup_mode = False
+        self._face_login()
+
+    def _recover_officer_photo(self):
+        """Guarded recovery of a missing officer photograph file.
+
+        Only offered when an officer record exists but its photo
+        file is gone. The typed CNIC must match the officer record
+        (checked inside nadra_db.recover_officer_photo, which also
+        writes the attempt to the Security & Log), and the new
+        photograph is a fresh LIVE camera capture - the same capture
+        path as enrollment. It can never create an officer or
+        replace a photograph that is present.
+        """
+        cnic = self._recovery_cnic.get().strip() \
+            if hasattr(self, "_recovery_cnic") else ""
+        if not cnic:
+            messagebox.showerror(
+                "Recovery", "Please enter the officer's CNIC first.")
+            return
+        code = self._recovery_code.get() \
+            if hasattr(self, "_recovery_code") else None
+        if nadra_db.officer_recovery_code_is_set() and not code:
+            messagebox.showerror(
+                "Recovery",
+                "Please enter the officer's recovery code - it is "
+                "required now that a code has been set.")
+            return
+        live = _capture_face_photo(self)
+        if live is None:
+            return  # cancelled - stay on the login window
+        fd, tmp = tempfile.mkstemp(suffix=".jpg",
+                                   prefix="officer_recovery_")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(live)
+            ok, msg = nadra_db.recover_officer_photo(cnic, tmp, code)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if not ok:
+            messagebox.showerror("Recovery Refused", msg)
+            return
+        self._recovery_mode = False
+        if not nadra_db.officer_recovery_code_is_set():
+            # Audit-4 fix 3: that was a LEGACY (CNIC-only) recovery -
+            # the officer must set a recovery code before this flow
+            # continues to face login, so CNIC-only recovery never
+            # happens twice.
+            messagebox.showinfo(
+                "Set a Recovery Code",
+                "The photograph has been recovered. Before "
+                "continuing, you must now set a recovery code - "
+                "from now on, recovery will require it as well as "
+                "your CNIC.")
+            if not _prompt_new_recovery_code(self):
+                messagebox.showwarning(
+                    "Recovery Code Still Not Set",
+                    "The photograph is restored, but no recovery "
+                    "code was set. You can set one from the main "
+                    "window (Set / Change Recovery Code) after "
+                    "logging in with your face.")
+                return
+        messagebox.showinfo(
+            "Photograph Recovered",
+            msg + " Your face will now be verified once to log in.")
         self._face_login()
 
     def _face_login(self):
@@ -352,10 +542,20 @@ class NadraLogin(tk.Tk):
         try:
             officer_path = nadra_db.officer_photo_abspath()
             if officer_path is None:
-                messagebox.showinfo(
-                    "No Officer Photograph",
-                    "No photograph has been recorded for the officer. "
-                    "Please record one first by using the setup button.")
+                if nadra_db.get_officer() is not None:
+                    messagebox.showinfo(
+                        "Officer Photograph Missing",
+                        "The officer's photograph file is missing. "
+                        "Use the 'Recover Officer Photo' option on "
+                        "this window - it asks for the officer's "
+                        "CNIC and a fresh live photograph - to "
+                        "restore it.")
+                else:
+                    messagebox.showinfo(
+                        "No Officer Photograph",
+                        "No photograph has been recorded for the "
+                        "officer. Please record one first by using "
+                        "the setup button.")
                 return
             live = _capture_face_photo(self)
             if live is None:
@@ -368,6 +568,12 @@ class NadraLogin(tk.Tk):
                 "Face login could not be completed. Please try again.")
             return
         if ok:
+            try:
+                _sl.log("NADRA", "nadra_login",
+                        "NADRA officer face login successful.",
+                        status="ok")
+            except Exception:
+                pass
             self._open_main_app()
         elif detail.startswith("too_dark"):
             messagebox.showwarning(
@@ -432,6 +638,9 @@ class NadraApp(tk.Tk):
         self.officer_status.pack(side="left", padx=(4, 8))
         tk.Button(officer_bar, text="Set or Change Officer Photo",
                   command=self.choose_officer_photo).pack(side="left")
+        tk.Button(officer_bar, text="Set / Change Recovery Code",
+                  command=self.set_change_recovery_code)\
+            .pack(side="left", padx=(6, 0))
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=8, pady=8)
         self.tab_records = ttk.Frame(nb)
@@ -805,6 +1014,50 @@ class NadraApp(tk.Tk):
                            "It is not an official NADRA identity card.",
                  font=("Segoe UI", 8), fg="#666",
                  bg="white").pack(pady=(0, 10))
+
+    def set_change_recovery_code(self):
+        """Set or change the officer recovery code (audit-4 fix 3).
+
+        This action only exists here, AFTER a successful face
+        login. When a code is already set, the CURRENT code must
+        be entered before a new one is accepted. The code is used
+        solely for officer-photograph recovery - it never logs
+        anyone in.
+        """
+        if nadra_db.officer_recovery_code_is_set():
+            current = simpledialog.askstring(
+                "Recovery Code",
+                "Enter the CURRENT recovery code first:",
+                show="*", parent=self)
+            if current is None:
+                return
+            if not nadra_db.verify_officer_recovery_code(current):
+                try:
+                    _sl.log("NADRA",
+                            "officer_recovery_code_change_failed",
+                            "A recovery-code change was refused: "
+                            "the current code entered was incorrect.",
+                            status="warn")
+                except Exception:
+                    pass
+                messagebox.showerror(
+                    "Recovery Code",
+                    "The current recovery code entered is "
+                    "incorrect. The code was not changed.",
+                    parent=self)
+                return
+        if _prompt_new_recovery_code(self):
+            try:
+                _sl.log("NADRA", "officer_recovery_code_changed",
+                        "The officer recovery code was set/changed "
+                        "from the NADRA app after a face login.",
+                        status="ok")
+            except Exception:
+                pass
+            messagebox.showinfo(
+                "Recovery Code",
+                "The recovery code has been recorded. Keep it "
+                "written down somewhere safe.", parent=self)
 
     def refresh_officer_status(self):
         has = nadra_db.officer_photo_abspath() is not None

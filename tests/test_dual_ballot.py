@@ -104,44 +104,10 @@ def main():
     check("NA-only voter: NA yes, PA no",
           wallet_service.ballot_eligibility(sakina) == (True, False))
 
-    # --- the same voter votes in BOTH elections (local mode) ---
-    voting_db.create_election("NA Election (Test)", "NA")
-    voting_db.create_election("PA Election (Test)", "PA")
-    elections = voting_db.get_elections()
-    na = next(e for e in elections if e["ballot_type"] == "NA")
-    pa = next(e for e in elections if e["ballot_type"] == "PA")
-    voting_db.add_candidate(na["id"], "NA Candidate", "Party A", "Sher",
-                            "NA-254")
-    voting_db.add_candidate(na["id"], "Doosra Halqa", "Party B", "Teer",
-                            "NA-262")
-    voting_db.add_candidate(pa["id"], "PB Candidate", "Party C", "Oont",
-                            "PB-13")
-    cands_na = voting_db.get_candidates(na["id"], "NA-254")
-    cands_pa = voting_db.get_candidates(pa["id"], "PB-13")
-    election_service.start_election(na["id"])
-    election_service.start_election(pa["id"])
-
-    vid = voter["id"]
-    na_halqa = vs.halqa_for_ballot(voter["constituency"],
-                                   voter["provincial_constituency"], "NA")
-    pa_halqa = vs.halqa_for_ballot(voter["constituency"],
-                                   voter["provincial_constituency"], "PA")
-    ok, _, _ = vs.cast_vote(vid, na_halqa, na["id"], cands_na[0]["id"])
-    check("NA vote cast (apne NA halqe ke candidate ko)", ok)
-    ok, _, _ = vs.cast_vote(vid, pa_halqa, pa["id"], cands_pa[0]["id"])
-    check("WAHI voter PA vote bhi de sakta hai (subai halqa)", ok)
-    ok, msg, _ = vs.cast_vote(vid, na_halqa, na["id"], cands_na[0]["id"])
-    check("same election me doosra vote rejected", not ok)
-    other = next(c for c in voting_db.get_candidates(na["id"])
-                 if c["constituency"] == "NA-262")
-    voter2 = voting_db.get_voter_by_cnic_hash(
-        nadra_db.hash_cnic("54401-6234567-2"))
-    ok, _, _ = vs.cast_vote(voter2["id"], "NA-254", na["id"], other["id"])
-    check("doosre halqe ke candidate ko vote nahi ja sakta", not ok)
-    no_halqa = vs.halqa_for_ballot("NA-254", "", "PA")
-    ok, _, _ = vs.cast_vote(voter2["id"], no_halqa, pa["id"],
-                            cands_pa[0]["id"])
-    check("bina subai halqe ke PA vote nahi ho sakta", not ok)
+    # The casting half of the dual ballot used to run through the
+    # removed local ledger. It is now proven ON-CHAIN in
+    # tests/test_dual_ballot_onchain.py (commit + reveal of BOTH
+    # ballots in ONE election, per-ballot counts, mismatch negatives).
 
     print(f"\nAll {len(PASSED)} dual-ballot checks passed.")
 

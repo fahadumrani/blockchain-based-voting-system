@@ -104,7 +104,13 @@ def main():
 
     # --- GUI: Sepolia flow through the guide + legacy local ---
     voting_db.init_db()
-    voting_db.create_election("Legacy Local Election", "NA")
+    # A legacy local row is pre-removal data: insert it directly,
+    # since no API can create a local election any more.
+    with voting_db.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO elections (title, ballot_type, mode)"
+            " VALUES ('Legacy Local Election', 'NA', 'local')")
+        conn.commit()
     voting_db.create_election("Guide Sepolia Election", "NA",
                               mode="sepolia", onchain_id=7,
                               contract_address="0x1e8B3c2BaF0776A02196704B8c3f802C05001648")

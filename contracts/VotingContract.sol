@@ -47,13 +47,19 @@ contract VotingContract {
     // ---------------- Per-voter registration ----------------
     mapping(address => bool) public isRegistered;
     mapping(address => mapping(uint8 => bool)) public eligibleBallot;
-    mapping(address => string) public voterConstituency;   // e.g. "NA-101"
+    // voter => ballot => constituency: NA and PA halqas are stored
+    // separately, so a PA reveal is checked against the voter's PA
+    // halqa, never against the NA halqa.
+    mapping(address => mapping(uint8 => string)) public voterConstituency;
+    // voter => keyed (HMAC) CNIC hash recorded at registration
+    mapping(address => bytes32) public voterCnicHash;
 
     event ElectionCreated(uint256 indexed electionId, string title);
     event CandidateAdded(uint256 indexed electionId, uint256 indexed candidateId, string name);
     event CandidateEdited(uint256 indexed electionId, uint256 indexed candidateId);
     event CandidateRemoved(uint256 indexed electionId, uint256 indexed candidateId);
-    event VoterRegistered(address indexed voter, string constituency);
+    event VoterRegistered(address indexed voter, bool naEligible,
+                          bool paEligible, bytes32 cnicHash);
     event PhaseChanged(uint256 indexed electionId, Phase phase);
     event Commitment(uint256 indexed electionId, address indexed voter, uint8 ballot, bytes32 commitment);
     event Revealed(uint256 indexed electionId, address indexed voter, uint8 ballot, uint256 candidateId);
@@ -175,16 +181,36 @@ contract VotingContract {
     }
 
     // ---------------- Voter registration (owner-authorized) ----------------
-    function registerVoter(address voter, string calldata constituency,
-                           bool naEligible, bool paEligible) external onlyOwner {
+    function registerVoter(address voter, string calldata naConstituency,
+                           string calldata paConstituency,
+                           bool naEligible, bool paEligible,
+                           bytes32 cnicHash) external onlyOwner {
         require(_elections[lastElectionId].phase == Phase.Setup,
                 "voters lock after setup");
-        require(bytes(constituency).length > 0, "constituency required");
+        require(naEligible || paEligible, "no ballot eligibility");
+        if (naEligible) {
+            require(bytes(naConstituency).length > 0,
+                    "NA constituency required");
+        }
+        if (paEligible) {
+            require(bytes(paConstituency).length > 0,
+                    "PA constituency required");
+        }
         isRegistered[voter] = true;
-        voterConstituency[voter] = constituency;
+        voterConstituency[voter][NA] = naConstituency;
+        voterConstituency[voter][PA] = paConstituency;
+        voterCnicHash[voter] = cnicHash;
         eligibleBallot[voter][NA] = naEligible;
         eligibleBallot[voter][PA] = paEligible;
-        emit VoterRegistered(voter, constituency);
+        emit VoterRegistered(voter, naEligible, paEligible, cnicHash);
+    }
+
+    /// @notice The constituency a voter is registered with for one
+    /// ballot (0 = NA, 1 = PA).
+    function voterConstituencyOf(address voter, uint8 ballot)
+        public view returns (string memory)
+    {
+        return voterConstituency[voter][ballot];
     }
 
     function isEligible(address voter, uint8 ballot) public view returns (bool) {
@@ -231,9 +257,10 @@ contract VotingContract {
         Candidate storage c = e.candidates[candidateId];
         require(c.active, "invalid candidate");
         require(c.assemblyType == ballot, "candidate assembly mismatch");
-        // Constituency must match the voter's registered constituency.
+        // Constituency must match the voter's registered constituency
+        // FOR THIS BALLOT (NA halqa for the NA ballot, PA halqa for PA).
         require(keccak256(bytes(c.constituency)) ==
-                keccak256(bytes(voterConstituency[msg.sender])),
+                keccak256(bytes(voterConstituency[msg.sender][ballot])),
                 "constituency mismatch");
         bytes32 expected = hashCommitment(electionId, ballot, candidateId,
                                           nonce, msg.sender);

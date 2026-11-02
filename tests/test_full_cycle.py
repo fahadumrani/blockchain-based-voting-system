@@ -19,7 +19,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-os.environ["VOTING_KEY"] = "full-cycle-secret"
+os.environ["VOTING_KEY"] = "full-cycle-secret-0123456789abcdef"
 os.environ["VOTING_ADMIN_KEY"] = "0x" + "00" * 31 + "01"
 
 import config  # noqa: E402
@@ -28,6 +28,13 @@ _tmp = tempfile.mkdtemp(prefix="voting_cycle_")
 config.NADRA_DB_PATH = os.path.join(_tmp, "test_nadra.db")
 config.VOTING_DB_PATH = os.path.join(_tmp, "test_voting.db")
 config.NADRA_PHOTOS_DIR = os.path.join(_tmp, "nadra_photos")
+# Audit-4 repair: the Admin candidate flow copies photo/symbol
+# files into CANDIDATE_PHOTOS_DIR - without this redirect the
+# suite wrote its 8-byte stub images over the REAL shipped
+# candidate images in data/candidate_photos/ (the source of the
+# invalid stubs the fourth audit found). Real data stays
+# untouched, as this suite's header promises.
+config.CANDIDATE_PHOTOS_DIR = os.path.join(_tmp, "candidate_photos")
 
 from database import init_db, nadra_db, voting_db  # noqa: E402
 from services import election_service as es  # noqa: E402
@@ -91,12 +98,19 @@ def run_tests():
     app.update_idletasks(); app.update()
     key_c = next(k for k, v in app._emap.items() if v["id"] == eid)
     app.c_election.set(key_c)
+    # Candidate photo + symbol image are REQUIRED in the Admin form
+    # (audit fix) - give the form real files to point at.
+    _img = os.path.join(_tmp, "cand.png")
+    with open(_img, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n")
     for nm, pt, sy in [("Ali Nawaz", "Party A", "Star"),
                        ("Sara Iqbal", "Party B", "Moon")]:
         app.c_name.delete(0, "end"); app.c_name.insert(0, nm)
         app.c_party.delete(0, "end"); app.c_party.insert(0, pt)
         app.c_symbol.delete(0, "end"); app.c_symbol.insert(0, sy)
         app.c_const.delete(0, "end"); app.c_const.insert(0, "NA-262")
+        app.c_photo.delete(0, "end"); app.c_photo.insert(0, _img)
+        app.c_symbol_img.delete(0, "end"); app.c_symbol_img.insert(0, _img)
         app._add_candidate()
         wait_chain(app)
     cands = voting_db.get_candidates(eid)
@@ -142,8 +156,8 @@ def run_tests():
         nadra_db.hash_cnic("54401-1111111-1"))
     w = voting_db.get_wallet(voter["id"])
     contract = svc.get_contract(address)
-    check("provision funds the voter wallet (GUI)",
-          w["status"] == "funded")
+    check("provision funds + registers the voter wallet (GUI)",
+          w["status"] == "registered")
     check("voter registered on-chain",
           contract.functions.isRegistered(w["address"]).call())
 

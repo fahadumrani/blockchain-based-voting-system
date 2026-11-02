@@ -1,11 +1,11 @@
 """Voting system database (data/voting.db) — schema and queries.
 
-Stores voter accounts (CNIC stored as a SHA-256 hash, never raw),
-elections, candidates, votes and the blockchain ledger blocks.
+Stores voter accounts (CNIC stored as a keyed HMAC hash, never raw,
+and never a password - login is CNIC + face only), elections,
+candidates, custodial wallets, encrypted pending reveals and the
+append-only Security & Log.
 """
-import hashlib
 import os
-import secrets
 import sqlite3
 
 import config
@@ -13,10 +13,11 @@ import config
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS voters (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    cnic_hash TEXT UNIQUE NOT NULL,   -- SHA-256 of CNIC; raw CNIC NOT stored
+    cnic_hash TEXT UNIQUE NOT NULL,   -- keyed HMAC of CNIC; raw CNIC NOT stored
+    nadra_id INTEGER,                 -- NADRA citizens.id (internal FK link,
+                                      -- audit-4 fix 6; NOT sensitive data)
     constituency TEXT NOT NULL,
     provincial_constituency TEXT DEFAULT '',  -- subai halqa (PB-...)
-    password TEXT NOT NULL,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS elections (
@@ -24,9 +25,9 @@ CREATE TABLE IF NOT EXISTS elections (
     title TEXT NOT NULL,
     ballot_type TEXT NOT NULL CHECK (ballot_type IN ('NA', 'PA')),
     status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'active', 'closed')),
+        CHECK (status IN ('pending', 'active', 'reveal', 'closed')),
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    mode TEXT DEFAULT 'local',           -- V2: 'local' or 'sepolia'
+    mode TEXT DEFAULT 'sepolia',         -- V2: elections are Sepolia-only
     onchain_id INTEGER,                  -- V2: assigned by Sepolia contract
     contract_address TEXT,              -- V2: deployed Sepolia contract
     results_published INTEGER DEFAULT 0,-- V2: 1=results shown on website
@@ -40,47 +41,32 @@ CREATE TABLE IF NOT EXISTS candidates (
     symbol TEXT NOT NULL DEFAULT '',
     constituency TEXT NOT NULL,
     photo_path TEXT DEFAULT '',
-    symbol_path TEXT DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS votes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    election_id INTEGER NOT NULL REFERENCES elections(id) ON DELETE CASCADE,
-    candidate_id INTEGER NOT NULL REFERENCES candidates(id),
-    voter_id INTEGER NOT NULL REFERENCES voters(id),
-    receipt TEXT UNIQUE NOT NULL,
-    block_index INTEGER,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE (election_id, voter_id)   -- one vote per voter per election
+    symbol_path TEXT DEFAULT '',
+    add_tx_hash TEXT DEFAULT ''      -- Sepolia addCandidate tx hash
 );
 CREATE TABLE IF NOT EXISTS login_attempts (
     cnic_hash TEXT PRIMARY KEY,
     fails INTEGER NOT NULL DEFAULT 0,
-    locked_until TEXT DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS ledger (
-    block_index INTEGER PRIMARY KEY,
-    election_id INTEGER NOT NULL,
-    candidate_id INTEGER NOT NULL,
-    receipt TEXT UNIQUE NOT NULL,
-    timestamp REAL NOT NULL,
-    previous_hash TEXT NOT NULL,
-    block_hash TEXT NOT NULL
+    locked_until TEXT DEFAULT '',
+    first_fail_at TEXT DEFAULT ''   -- start of the current failure window
 );
 -- ===== V2 additions (created via migration, safe to re-run) =====
 CREATE TABLE IF NOT EXISTS security_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
-    source TEXT NOT NULL,            -- 'Website' or 'Blockchain'
+    source TEXT NOT NULL,            -- 'Website'/'Blockchain'/'Admin'/'NADRA'
     event TEXT NOT NULL,             -- event / operation type
     message TEXT NOT NULL,
     tx_hash TEXT DEFAULT '',
-    status TEXT DEFAULT ''
+    status TEXT DEFAULT '',
+    cnic_hash TEXT DEFAULT ''        -- keyed CNIC hash for login events (H4)
 );
 CREATE TABLE IF NOT EXISTS wallets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     voter_id INTEGER NOT NULL UNIQUE REFERENCES voters(id),
     address TEXT NOT NULL UNIQUE,    -- public address only, never a key
-    status TEXT NOT NULL DEFAULT 'unfunded',  -- pending/funded/funding_failed
+    status TEXT NOT NULL DEFAULT 'unfunded',  -- unfunded/funded/registered/
+                                              -- funding_failed/registration_failed
     funding_tx_hash TEXT DEFAULT '',
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
@@ -89,13 +75,14 @@ CREATE TABLE IF NOT EXISTS pending_reveals (
     election_id INTEGER NOT NULL REFERENCES elections(id) ON DELETE CASCADE,
     voter_id INTEGER NOT NULL REFERENCES voters(id),
     ballot_type TEXT NOT NULL CHECK (ballot_type IN ('NA', 'PA')),
-    candidate_id INTEGER NOT NULL,
-    -- nonce and candidate selection are stored ENCRYPTED (handle points at
-    -- the wallet_service ciphertext blob) - never plaintext at rest.
+    -- The chosen candidate id exists ONLY inside the encrypted blob
+    -- (audit fix C2): there is deliberately NO plaintext candidate_id
+    -- column, so this table alone cannot link a voter to a candidate.
     encrypted_secret TEXT NOT NULL,
     commitment TEXT NOT NULL,
-    commit_tx_hash TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'committed',  -- committed/revealed/failed
+    commit_tx_hash TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'committed',  -- sending/committed/
+                            -- sent_unconfirmed/revealed/reveal_failed/failed
     reveal_tx_hash TEXT DEFAULT '',
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (election_id, voter_id, ballot_type)
@@ -103,31 +90,60 @@ CREATE TABLE IF NOT EXISTS pending_reveals (
 """
 
 
-def _migrate_add_missing_columns(conn: sqlite3.Connection) -> None:
-    """Add any V2 columns to existing tables if they are missing.
+def _add_column_if_missing(conn, table: str, col: str, defn: str) -> None:
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+    if cols and col not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {defn}")
 
-    Safe to call repeatedly; each ALTER TABLE only runs if the column
-    does not already exist.  This repairs databases that were created
-    before V2 (before elections.mode / elections.contract_address etc.)
-    were added to the SCHEMA definition.
-    """
-    election_cols = [r[1] for r in conn.execute("PRAGMA table_info(elections)")]
+
+def _migrate_add_missing_columns(conn: sqlite3.Connection) -> None:
+    """Add any missing columns to existing tables (idempotent).
+
+    This is the ONE column-migration used by both init_db() and
+    migrate() (audit fix L5 - the logic used to live in two places).
+    Repairs databases created before V2 columns existed."""
     for col, defn in [
-        ("mode",               "TEXT DEFAULT 'local'"),
+        ("mode",               "TEXT DEFAULT 'sepolia'"),
         ("onchain_id",         "INTEGER"),
         ("contract_address",   "TEXT"),
         ("results_published", "INTEGER DEFAULT 0"),
         ("create_tx_hash",     "TEXT DEFAULT ''"),
     ]:
-        if col not in election_cols:
-            conn.execute(f"ALTER TABLE elections ADD COLUMN {col} {defn}")
-    cand_cols = [r[1] for r in conn.execute("PRAGMA table_info(candidates)")]
-    if cand_cols and "photo_path" not in cand_cols:
-        conn.execute(
-            "ALTER TABLE candidates ADD COLUMN photo_path TEXT DEFAULT ''")
-    if cand_cols and "symbol_path" not in cand_cols:
-        conn.execute(
-            "ALTER TABLE candidates ADD COLUMN symbol_path TEXT DEFAULT ''")
+        _add_column_if_missing(conn, "elections", col, defn)
+    _add_column_if_missing(conn, "candidates", "photo_path",
+                           "TEXT DEFAULT ''")
+    _add_column_if_missing(conn, "candidates", "symbol_path",
+                           "TEXT DEFAULT ''")
+    _add_column_if_missing(conn, "candidates", "add_tx_hash",
+                           "TEXT DEFAULT ''")
+    _add_column_if_missing(conn, "voters", "provincial_constituency",
+                           "TEXT DEFAULT ''")
+    _add_column_if_missing(conn, "voters", "nadra_id", "INTEGER")
+    _add_column_if_missing(conn, "security_log", "cnic_hash",
+                           "TEXT DEFAULT ''")
+    _add_column_if_missing(conn, "login_attempts", "first_fail_at",
+                           "TEXT DEFAULT ''")
+
+
+def _table_sql(conn, table: str) -> str:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+        (table,)).fetchone()
+    return row[0] if row else ""
+
+
+def _rebuild_table(conn, table: str, create_body: str, columns: list) -> None:
+    """Rebuild a table with a new definition, copying shared columns.
+
+    Used when a column must be DROPPED or a CHECK constraint changed -
+    SQLite cannot do either in place. Foreign keys are disabled by the
+    caller for the duration."""
+    cols = ", ".join(columns)
+    conn.execute(f"CREATE TABLE {table}_new ({create_body})")
+    conn.execute(f"INSERT INTO {table}_new ({cols}) SELECT {cols}"
+                 f" FROM {table}")
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
 
 
 def get_connection() -> sqlite3.Connection:
@@ -149,29 +165,83 @@ def _column_names(conn, table: str) -> set:
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+_ELECTIONS_BODY = """
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    ballot_type TEXT NOT NULL CHECK (ballot_type IN ('NA', 'PA')),
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'active', 'reveal', 'closed')),
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    mode TEXT DEFAULT 'sepolia',
+    onchain_id INTEGER,
+    contract_address TEXT,
+    results_published INTEGER DEFAULT 0,
+    create_tx_hash TEXT DEFAULT ''
+"""
+
+_VOTERS_BODY = """
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cnic_hash TEXT UNIQUE NOT NULL,
+    nadra_id INTEGER,
+    constituency TEXT NOT NULL,
+    provincial_constituency TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+"""
+
+_PENDING_BODY = """
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    election_id INTEGER NOT NULL REFERENCES elections(id) ON DELETE CASCADE,
+    voter_id INTEGER NOT NULL REFERENCES voters(id),
+    ballot_type TEXT NOT NULL CHECK (ballot_type IN ('NA', 'PA')),
+    encrypted_secret TEXT NOT NULL,
+    commitment TEXT NOT NULL,
+    commit_tx_hash TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'committed',
+    reveal_tx_hash TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (election_id, voter_id, ballot_type)
+"""
+
+
 def migrate() -> None:
-    """Non-destructive V2 migration: add columns only if absent."""
+    """Bring any existing voting.db up to the current schema.
+
+    Idempotent and non-destructive: adds missing columns, rebuilds
+    the three tables whose definitions changed in the 2026-11-02
+    audit fix pass (voters: password column dropped; elections:
+    'reveal' status allowed; pending_reveals: plaintext candidate_id
+    dropped - C2), and installs the append-only triggers on
+    security_log (H5)."""
     with get_connection() as conn:
-        cols = _column_names(conn, "elections")
-        additions = {
-            "mode": "TEXT NOT NULL DEFAULT 'local'",
-            "onchain_id": "INTEGER",
-            "contract_address": "TEXT",
-            "results_published": "INTEGER DEFAULT 0",
-            "create_tx_hash": "TEXT DEFAULT ''",
-        }
-        for col, definition in additions.items():
-            if col not in cols:
-                conn.execute(
-                    f"ALTER TABLE elections ADD COLUMN {col} {definition}")
-        voter_cols = _column_names(conn, "voters")
-        if "provincial_constituency" not in voter_cols:
-            conn.execute("ALTER TABLE voters ADD COLUMN"
-                         " provincial_constituency TEXT DEFAULT ''")
-        missing = [c for c in ("cnic_hash", "password")
-                   if c not in _column_names(conn, "voters")]
-        # safety: do not auto-drop; voters table already has these columns.
-        _ = missing
+        conn.execute("PRAGMA foreign_keys=OFF")
+        _migrate_add_missing_columns(conn)
+        if "password" in _column_names(conn, "voters"):
+            _rebuild_table(conn, "voters", _VOTERS_BODY,
+                           ["id", "cnic_hash", "nadra_id",
+                            "constituency",
+                            "provincial_constituency", "created_at"])
+        if "'reveal'" not in _table_sql(conn, "elections"):
+            _rebuild_table(conn, "elections", _ELECTIONS_BODY,
+                           ["id", "title", "ballot_type", "status",
+                            "created_at", "mode", "onchain_id",
+                            "contract_address", "results_published",
+                            "create_tx_hash"])
+        if "candidate_id" in _column_names(conn, "pending_reveals"):
+            _rebuild_table(conn, "pending_reveals", _PENDING_BODY,
+                           ["id", "election_id", "voter_id", "ballot_type",
+                            "encrypted_secret", "commitment",
+                            "commit_tx_hash", "status", "reveal_tx_hash",
+                            "created_at"])
+        conn.executescript("""
+            CREATE TRIGGER IF NOT EXISTS security_log_no_update
+            BEFORE UPDATE ON security_log
+            BEGIN SELECT RAISE(ABORT, 'security_log is append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS security_log_no_delete
+            BEFORE DELETE ON security_log
+            BEGIN SELECT RAISE(ABORT, 'security_log is append-only'); END;
+        """)
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.commit()
 
 
 # ---------------- Voters ----------------
@@ -200,30 +270,50 @@ def login_lock_seconds(cnic_hash: str) -> int:
 
 def record_login_failure(cnic_hash: str) -> bool:
     """Count one failed face match. Returns True when this failure
-    trips the lockout (MAX_LOGIN_FAILS reached)."""
+    trips the lockout (MAX_LOGIN_FAILS reached).
+
+    Failures only accumulate inside a LOGIN_LOCK_MINUTES window
+    (audit fix M3): a failure older than the window no longer counts
+    toward the lock - the window restarts at the next failure."""
     from datetime import datetime, timedelta
     now = datetime.utcnow()
+    window = timedelta(minutes=LOGIN_LOCK_MINUTES)
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT fails, locked_until FROM login_attempts"
+            "SELECT fails, locked_until, first_fail_at FROM login_attempts"
             " WHERE cnic_hash=?", (cnic_hash,)).fetchone()
         fails = (row["fails"] if row else 0) + 1
-        locked_until = ""
-        if row and row["locked_until"]:
+        first_fail_at = row["first_fail_at"] if row else ""
+        locked_until = row["locked_until"] if row else ""
+        lock_active = False
+        if locked_until:
             try:
-                if datetime.fromisoformat(row["locked_until"]) <= now:
-                    fails = 1  # old lock expired - a fresh window
+                lock_active = datetime.fromisoformat(locked_until) > now
             except ValueError:
-                pass
+                lock_active = False
+        if not lock_active:
+            window_expired = True
+            if first_fail_at:
+                try:
+                    window_expired = (
+                        now - datetime.fromisoformat(first_fail_at)
+                        > window)
+                except ValueError:
+                    window_expired = True
+            if window_expired:
+                fails = 1
+                first_fail_at = now.isoformat()
+                locked_until = ""
         tripped = fails >= MAX_LOGIN_FAILS
         if tripped:
-            locked_until = (
-                now + timedelta(minutes=LOGIN_LOCK_MINUTES)).isoformat()
+            locked_until = (now + window).isoformat()
         conn.execute(
-            "INSERT INTO login_attempts (cnic_hash, fails, locked_until)"
-            " VALUES (?,?,?) ON CONFLICT(cnic_hash) DO UPDATE SET"
-            " fails=excluded.fails, locked_until=excluded.locked_until",
-            (cnic_hash, fails, locked_until))
+            "INSERT INTO login_attempts (cnic_hash, fails, locked_until,"
+            " first_fail_at) VALUES (?,?,?,?)"
+            " ON CONFLICT(cnic_hash) DO UPDATE SET"
+            " fails=excluded.fails, locked_until=excluded.locked_until,"
+            " first_fail_at=excluded.first_fail_at",
+            (cnic_hash, fails, locked_until, first_fail_at))
         conn.commit()
     return tripped
 
@@ -236,35 +326,24 @@ def clear_login_failures(cnic_hash: str) -> None:
         conn.commit()
 
 
-def hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
-                                 bytes.fromhex(salt), 100_000).hex()
-    return f"{salt}${digest}"
-
-
-def verify_password(stored: str, password: str) -> bool:
-    try:
-        salt, digest = stored.split("$", 1)
-    except ValueError:
-        return False
-    calc = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
-                               bytes.fromhex(salt), 100_000).hex()
-    return secrets.compare_digest(calc, digest)
-
-
-def create_voter(cnic_hash: str, constituency: str, password: str,
-                 provincial_constituency: str = "") -> tuple:
-    """Returns (ok, message)."""
+def create_voter(cnic_hash: str, constituency: str,
+                 provincial_constituency: str = "",
+                 nadra_id: int = None) -> tuple:
+    """Create a voter account from a NADRA sync. There is no password
+    anywhere in the system - website login is CNIC + face only.
+    `nadra_id` links the row to its NADRA citizens record (audit-4
+    fix 6) so a later sync can find the row even after the CNIC
+    hash key changes. Returns (ok, message)."""
     try:
         with get_connection() as conn:
             conn.execute(
-                "INSERT INTO voters (cnic_hash, constituency, password,"
-                " provincial_constituency) VALUES (?,?,?,?)",
-                (cnic_hash, constituency, hash_password(password),
+                "INSERT INTO voters (cnic_hash, nadra_id,"
+                " constituency, provincial_constituency)"
+                " VALUES (?,?,?,?)",
+                (cnic_hash, nadra_id, constituency,
                  (provincial_constituency or "").strip()),
             )
-        return True, "Voter registered successfully."
+        return True, "Voter account created from the NADRA record."
     except sqlite3.IntegrityError:
         return False, "This voter is already registered."
 
@@ -273,6 +352,19 @@ def get_voter_by_cnic_hash(cnic_hash: str):
     with get_connection() as conn:
         return conn.execute(
             "SELECT * FROM voters WHERE cnic_hash = ?", (cnic_hash,)
+        ).fetchone()
+
+
+def get_voter_by_nadra_id(nadra_id: int):
+    """One voter row by its NADRA citizens.id link (audit-4 fix 6),
+    or None. This is the stable identity the NADRA sync uses: the
+    CNIC hash changes when the install's hash key changes, the
+    link does not."""
+    if nadra_id is None:
+        return None
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT * FROM voters WHERE nadra_id = ?", (nadra_id,)
         ).fetchone()
 
 
@@ -294,7 +386,7 @@ def get_all_voters() -> list:
 
 # ---------------- Elections ----------------
 
-def create_election(title: str, ballot_type: str, mode: str = "local",
+def create_election(title: str, ballot_type: str, mode: str = "sepolia",
                     onchain_id: int = None,
                     contract_address: str = None,
                     create_tx_hash: str = "") -> tuple:
@@ -307,8 +399,10 @@ def create_election(title: str, ballot_type: str, mode: str = "local",
     # Canonicalize first: the Admin UI offers "Sepolia"/"Local" (any case),
     # stored values are always the lowercase canonical forms.
     mode = config.normalize_mode(mode)
-    if mode not in config.ELECTION_MODES:
-        return False, "Mode must be 'local' or 'sepolia'."
+    if mode != "sepolia":
+        return False, ("Elections are Sepolia-only: the local mode was "
+                       "removed. Legacy local rows remain readable as "
+                       "history but cannot be created.")
     if not title.strip():
         return False, "Election title is required."
     with get_connection() as conn:
@@ -364,7 +458,7 @@ def set_results_published(election_id: int, published: bool = True) -> tuple:
 
 
 def set_election_status(election_id: int, status: str) -> tuple:
-    if status not in ("pending", "active", "closed"):
+    if status not in ("pending", "active", "reveal", "closed"):
         return False, "Invalid status."
     with get_connection() as conn:
         cur = conn.execute(
@@ -380,6 +474,13 @@ def add_candidate(election_id: int, name: str, party: str, symbol: str,
                   symbol_path: str = "") -> tuple:
     if not name.strip() or not party.strip():
         return False, "Candidate name and party are required."
+    # Audit-3 fix 5: the symbol TEXT and the constituency are part
+    # of the ballot itself - a candidate with an empty constituency
+    # can never match a voter at reveal, so both are mandatory.
+    if not (symbol or "").strip():
+        return False, "Candidate symbol (text) is required."
+    if not (constituency or "").strip():
+        return False, "Candidate constituency is required."
     election = get_election(election_id)
     if not election:
         return False, "Election not found."
@@ -397,37 +498,61 @@ def add_candidate(election_id: int, name: str, party: str, symbol: str,
     return True, "Candidate added."
 
 
+def _candidate_election_status(conn, candidate_id: int):
+    row = conn.execute(
+        "SELECT e.status FROM candidates c JOIN elections e"
+        " ON e.id = c.election_id WHERE c.id = ?", (candidate_id,)
+    ).fetchone()
+    return row["status"] if row else None
+
+
 def set_candidate_symbol(candidate_id: int, symbol_path: str) -> tuple:
     """Record a candidate's party-symbol image file name (kept in
     CANDIDATE_PHOTOS_DIR alongside candidate photos).
 
     The symbol image is shown on the voter website's ballot in place
-    of the text symbol - the nishan a voter recognises."""
+    of the text symbol - the nishan a voter recognises. Same
+    pending-only guard as add/update/delete (audit fix pass)."""
     with get_connection() as conn:
-        cur = conn.execute(
+        status = _candidate_election_status(conn, candidate_id)
+        if status is None:
+            return False, "Candidate not found."
+        if status != "pending":
+            return False, ("Candidate symbols can only be changed "
+                           "before voting starts.")
+        conn.execute(
             "UPDATE candidates SET symbol_path=? WHERE id=?",
             ((symbol_path or "").strip(), candidate_id))
-    return (True, "Candidate symbol saved.") if cur.rowcount \
-        else (False, "Candidate not found.")
+    return True, "Candidate symbol saved."
 
 
 def set_candidate_photo(candidate_id: int, photo_path: str) -> tuple:
     """Record a candidate's photo file name (in CANDIDATE_PHOTOS_DIR).
 
     The photo is shown on the voter website's ballot next to the
-    candidate's name, party and symbol."""
+    candidate's name, party and symbol. Same pending-only guard as
+    add/update/delete (audit fix pass)."""
     with get_connection() as conn:
-        cur = conn.execute(
+        status = _candidate_election_status(conn, candidate_id)
+        if status is None:
+            return False, "Candidate not found."
+        if status != "pending":
+            return False, ("Candidate photos can only be changed "
+                           "before voting starts.")
+        conn.execute(
             "UPDATE candidates SET photo_path=? WHERE id=?",
             ((photo_path or "").strip(), candidate_id))
-    return (True, "Candidate photo saved.") if cur.rowcount \
-        else (False, "Candidate not found.")
+    return True, "Candidate photo saved."
 
 
 def update_candidate(candidate_id: int, name: str, party: str, symbol: str,
                      constituency: str) -> tuple:
     if not name.strip() or not party.strip():
         return False, "Candidate name and party are required."
+    if not (symbol or "").strip():
+        return False, "Candidate symbol (text) is required."
+    if not (constituency or "").strip():
+        return False, "Candidate constituency is required."
     with get_connection() as conn:
         election = conn.execute(
             "SELECT e.status FROM candidates c JOIN elections e"
@@ -476,77 +601,20 @@ def get_candidates(election_id: int, constituency: str = None) -> list:
         ).fetchall()
 
 
-# ---------------- Votes + Ledger ----------------
-
-def record_vote(election_id: int, candidate_id: int, voter_id: int,
-                receipt: str, block: dict) -> tuple:
-    """Atomically insert the vote and its ledger block.
-
-    The UNIQUE (election_id, voter_id) constraint is the final guard
-    against duplicate votes. Returns (ok, message).
-    """
-    try:
-        with get_connection() as conn:
-            conn.execute(
-                "INSERT INTO votes (election_id, candidate_id, voter_id,"
-                " receipt, block_index) VALUES (?,?,?,?,?)",
-                (election_id, candidate_id, voter_id, receipt, block["index"]),
-            )
-            conn.execute(
-                "INSERT INTO ledger (block_index, election_id, candidate_id,"
-                " receipt, timestamp, previous_hash, block_hash)"
-                " VALUES (?,?,?,?,?,?,?)",
-                (block["index"], election_id, candidate_id, receipt,
-                 block["timestamp"], block["previous_hash"],
-                 block["block_hash"]),
-            )
-        return True, "Vote recorded on the ledger."
-    except sqlite3.IntegrityError as exc:
-        msg = str(exc)
-        if "voter_id" in msg:
-            return False, "Duplicate vote: you already voted in this ballot."
-        return False, f"Could not record vote: {msg}"
-
-
-def get_ledger_blocks() -> list:
-    """Return ledger rows as blockchain.validate_chain-compatible dicts."""
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM ledger ORDER BY block_index").fetchall()
-    return [{
-        "index": row["block_index"],
-        "data": {"election_id": row["election_id"],
-                 "candidate_id": row["candidate_id"],
-                 "receipt": row["receipt"]},
-        "timestamp": row["timestamp"],
-        "previous_hash": row["previous_hash"],
-        "block_hash": row["block_hash"],
-    } for row in rows]
-
-
-def next_block_index() -> int:
-    with get_connection() as conn:
-        row = conn.execute(
-            "SELECT COALESCE(MAX(block_index), 0) AS m FROM ledger").fetchone()
-    return row["m"] + 1
-
-
-def last_block_hash() -> str:
-    with get_connection() as conn:
-        row = conn.execute(
-            "SELECT block_hash FROM ledger ORDER BY block_index DESC LIMIT 1"
-        ).fetchone()
-    return row["block_hash"] if row else None
-
+# (The local-mode votes/ledger tables and their helpers were
+# removed with the local engine in the 2026-11-02 audit fix
+# pass; Sepolia votes live on-chain and their encrypted
+# reveal rows are managed below.)
 
 # ---------------- Security Log (V2) ----------------
 def log_security(source: str, event: str, message: str, tx_hash: str = "",
-                 status: str = "") -> None:
+                 status: str = "", cnic_hash: str = "") -> None:
     with get_connection() as conn:
         conn.execute(
             "INSERT INTO security_log (source, event, message, tx_hash,"
-            " status) VALUES (?,?,?,?,?)",
-            (source, event, message, tx_hash or "", status or ""))
+            " status, cnic_hash) VALUES (?,?,?,?,?,?)",
+            (source, event, message, tx_hash or "", status or "",
+             cnic_hash or ""))
 
 
 def get_security_log(limit: int = 200) -> list:
@@ -599,8 +667,13 @@ def delete_wallet(voter_id: int) -> None:
 
 
 def add_candidate_txhash(candidate_id: int, tx_hash: str) -> None:
-    """Store the on-chain addCandidate transaction hash on the candidate row."""
+    """Store the on-chain addCandidate transaction hash on the candidate row.
+
+    Safe on any initialized database (L4): the column is added first
+    if an older database does not have it yet."""
     with get_connection() as conn:
+        _add_column_if_missing(conn, "candidates", "add_tx_hash",
+                               "TEXT DEFAULT ''")
         conn.execute(
             "UPDATE candidates SET add_tx_hash=? WHERE id=?",
             (tx_hash or "", candidate_id))
@@ -608,19 +681,54 @@ def add_candidate_txhash(candidate_id: int, tx_hash: str) -> None:
 
 # ---------------- Pending Reveals (V2) ----------------
 def add_pending_reveal(election_id: int, voter_id: int, ballot_type: str,
-                       candidate_id: int, encrypted_secret: str,
-                       commitment: str, commit_tx_hash: str) -> tuple:
+                       encrypted_secret: str, commitment: str,
+                       commit_tx_hash: str = "",
+                       status: str = "committed") -> tuple:
+    """Store one encrypted reveal row. The candidate id is inside
+    encrypted_secret ONLY (C2) - it is never a plaintext column."""
     try:
         with get_connection() as conn:
             conn.execute(
                 "INSERT INTO pending_reveals (election_id, voter_id,"
-                " ballot_type, candidate_id, encrypted_secret, commitment,"
-                " commit_tx_hash) VALUES (?,?,?,?,?,?,?)",
-                (election_id, voter_id, ballot_type, candidate_id,
-                 encrypted_secret, commitment, commit_tx_hash))
+                " ballot_type, encrypted_secret, commitment,"
+                " commit_tx_hash, status) VALUES (?,?,?,?,?,?,?)",
+                (election_id, voter_id, ballot_type,
+                 encrypted_secret, commitment, commit_tx_hash or "",
+                 status))
         return True, "Pending reveal stored."
     except sqlite3.IntegrityError:
         return False, "A pending reveal already exists for this ballot."
+
+
+def get_pending_reveal_row(election_id: int, voter_id: int,
+                           ballot_type: str):
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT * FROM pending_reveals WHERE election_id=?"
+            " AND voter_id=? AND ballot_type=?",
+            (election_id, voter_id, ballot_type)).fetchone()
+
+
+def update_pending_secret(row_id: int, encrypted_secret: str,
+                          commitment: str) -> None:
+    """Refresh a 'failed' pending-reveal row for a retry (M6): new
+    encrypted blob + commitment, back to status 'sending'."""
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE pending_reveals SET encrypted_secret=?,"
+            " commitment=?, commit_tx_hash='', status='sending'"
+            " WHERE id=?", (encrypted_secret, commitment, row_id))
+        conn.commit()
+
+
+def update_pending_commit(row_id: int, commit_tx_hash: str,
+                          status: str) -> None:
+    """Record the commit transaction outcome on a 'sending' row (M6)."""
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE pending_reveals SET commit_tx_hash=?, status=?"
+            " WHERE id=?", (commit_tx_hash or "", status, row_id))
+        conn.commit()
 
 
 def get_pending_reveals(election_id: int = None,

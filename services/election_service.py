@@ -1,10 +1,15 @@
 """Election and candidate management (Admin app).
 
-V2 adds Sepolia phase control, contract status sync and persistent
-security logging; the V1 local demo functions are preserved and gated by
-each election's mode field. Modes are never mixed.
+Sepolia phase control, contract status sync and persistent security
+logging. Elections are Sepolia-only: the V1 local demo engine was
+removed in the 2026-11-02 audit fix pass (legacy local rows remain
+readable history but cannot be created, started or voted in).
+
+Attach model (audit fix H1): the NA and PA records of one election
+are two ballots of ONE on-chain election - they share a single
+(contract, onchain_id); creating the second record ATTACHES to the
+election the first record already created on-chain.
 """
-import blockchain
 import config
 from database import voting_db
 from services import security_log
@@ -43,20 +48,48 @@ def get_web3_service():
 
 
 # ---------------- creation / listing ----------------
-def create_election(title: str, ballot_type: str, mode: str = "local",
+def _paired_records(election) -> list:
+    """All local Sepolia records sharing this election's
+    (contract, onchain_id) - the NA record and its PA pair."""
+    if not election or not election["contract_address"] \
+            or election["onchain_id"] is None:
+        return [election] if election else []
+    addr = (election["contract_address"] or "").lower()
+    return [e for e in voting_db.get_elections("sepolia")
+            if (e["contract_address"] or "").lower() == addr
+            and e["onchain_id"] == election["onchain_id"]]
+
+
+def _set_status_for_records(election, status: str) -> None:
+    """Phase changes apply to the whole on-chain election, so BOTH
+    paired local records move together (audit fix H1)."""
+    for rec in _paired_records(election):
+        voting_db.set_election_status(rec["id"], status)
+
+
+def create_election(title: str, ballot_type: str, mode: str = "sepolia",
                     onchain_id: int = None,
                     contract_address: str = None) -> tuple:
-    """Create an election.
+    """Create an election (Sepolia only).
 
-    Local mode : store only (V1 behaviour, unchanged).
-    Sepolia    : create the election ON THE CONTRACT FIRST (signed by the
-                 Admin wallet via VOTING_ADMIN_KEY), then store the local
-                 record with the ASSIGNED on-chain id and the create tx
-                 hash. If the on-chain call fails, the whole create fails
-                 loudly - the UI never sees 'Election created' for an
-                 election that exists only locally.
+    The election is created ON THE CONTRACT FIRST (signed by the
+    Admin wallet via VOTING_ADMIN_KEY), then the local record is
+    stored with the ASSIGNED on-chain id and the create tx hash. If
+    the on-chain call fails, the whole create fails loudly - the UI
+    never sees 'Election created' for an election that exists only
+    locally.
+
+    Attach rule (H1): if a record already exists for this
+    (contract, onchain_id) with the COMPLEMENTARY ballot type, the
+    new record attaches to that same on-chain election - no second
+    createElection call. A second record with the SAME ballot type,
+    or a third record, is refused.
     """
     mode = config.normalize_mode(mode)
+    if mode != "sepolia":
+        return False, ("Elections are Sepolia-only: the local mode "
+                       "was removed and no local election can be "
+                       "created.")
     if mode == "sepolia":
         if _active_svc is None:
             security_log.log(
@@ -74,7 +107,16 @@ def create_election(title: str, ballot_type: str, mode: str = "local",
                if (e["contract_address"] or "").lower()
                == contract_address.lower()
                and e["onchain_id"] == int(onchain_id)]
-        if dup:
+        if len(dup) >= 2:
+            security_log.log(
+                "Blockchain", "create_election_failed",
+                f"Third record blocked: contract {contract_address} "
+                f"id {onchain_id} already has both an NA and a PA "
+                "record.", status="error")
+            return False, ("This on-chain election already has both "
+                           "its NA and PA records. One on-chain "
+                           "election carries exactly two ballots.")
+        if len(dup) == 1 and dup[0]["ballot_type"] == ballot_type:
             security_log.log(
                 "Blockchain", "create_election_failed",
                 f"Duplicate on-chain election blocked: contract "
@@ -84,6 +126,35 @@ def create_election(title: str, ballot_type: str, mode: str = "local",
                            f"by local election {dup[0]['id']} "
                            f"('{dup[0]['title']}'). Use a different "
                            "Onchain ID.")
+        if len(dup) == 1:
+            # ATTACH: the complementary ballot of an election that
+            # already exists on-chain. No createElection call - just
+            # record the pair, after confirming the chain knows it.
+            try:
+                contract = _active_svc.get_contract(contract_address)
+                exists = _sepolia_election_exists(contract,
+                                                  int(onchain_id))
+            except Exception:
+                exists = False
+            if not exists:
+                return False, ("Cannot attach: election "
+                               f"{onchain_id} does not exist on-chain "
+                               "at this contract address.")
+            stored_ok, store_msg = voting_db.create_election(
+                title, ballot_type, "sepolia", int(onchain_id),
+                contract_address,
+                create_tx_hash=dup[0]["create_tx_hash"] or "")
+            if not stored_ok:
+                return False, ("The local record could not be saved: "
+                               f"{store_msg}")
+            security_log.log(
+                "Blockchain", "election_attached",
+                f"{ballot_type} record attached to on-chain election "
+                f"{onchain_id} (pair of local election "
+                f"{dup[0]['id']}).", status="ok")
+            return True, (f"{ballot_type} ballot attached to the "
+                          f"existing on-chain election {onchain_id} "
+                          "- both ballots now share one election.")
         ok, msg, assigned, tx = create_sepolia_election_onchain(
             _active_svc, title, onchain_id, contract_address)
         if not ok:
@@ -300,6 +371,100 @@ def add_candidate_onchain(svc, election, name, party, symbol,
         return False, f"Contract rejected: {_plain_revert(exc)}", ""
 
 
+def _candidate_chain_guard(svc, election, action: str):
+    """Shared guards for candidate add/edit/remove on-chain.
+    Returns (contract, error_message); error_message '' means go."""
+    from services import security_log as _sl
+    if svc is None:
+        return None, "Not connected to Sepolia. Click Connect first."
+    err = svc.connect_or_none()
+    if err:
+        return None, f"Cannot reach Sepolia: {err}"
+    contract = svc.get_contract(election["contract_address"])
+    try:
+        if not svc.code_exists(election["contract_address"]):
+            return None, "No contract at the configured address."
+    except Exception as exc:
+        return None, f"Contract error: {exc}"
+    if not _sepolia_election_exists(contract, election["onchain_id"]):
+        return None, ("Election not on-chain yet. Create it with "
+                      "Mode=Sepolia first.")
+    try:
+        phase = contract.functions.getPhase(
+            election["onchain_id"]).call()
+        if phase != 0:  # 0 = Setup
+            return None, (f"Cannot {action} candidates: election is "
+                          "past Setup phase. Candidates can only be "
+                          "managed before voting starts.")
+    except Exception as exc:
+        return None, f"Cannot read election phase: {exc}"
+    return contract, ""
+
+
+def edit_candidate_onchain(svc, election, candidate_id, name, party,
+                           symbol, constituency, ballot_type,
+                           photo_ref="") -> tuple:
+    """Call VotingContract.editCandidate signed by the Admin wallet
+    (audit fix: edits used to be local-only). Returns (ok, msg, tx)."""
+    from services import security_log as _sl
+    contract, err_msg = _candidate_chain_guard(svc, election, "edit")
+    if contract is None:
+        _sl.log("Blockchain", "edit_candidate_failed",
+                f"Election {election['onchain_id']}: {err_msg}",
+                status="error")
+        return False, err_msg, ""
+    try:
+        assembly_type = 0 if ballot_type == "NA" else 1
+        fn = contract.functions.editCandidate(
+            election["onchain_id"], int(candidate_id), name,
+            photo_ref or "", party, symbol, constituency, assembly_type)
+        tx = svc.send_transaction(fn, _owner_address(svc), _owner_key())
+        receipt = svc.wait_receipt(tx)
+        if getattr(receipt, "status", 1) != 1:
+            raise RuntimeError(f"editCandidate reverted (tx {tx})")
+        _sl.log("Blockchain", "candidate_edited_onchain",
+                f"Election {election['onchain_id']}: candidate "
+                f"{candidate_id} ('{name}') edited on-chain.",
+                tx_hash=tx, status="ok")
+        return True, f"Candidate updated on-chain (tx {tx[:16]}...)", tx
+    except Exception as exc:
+        _sl.log("Blockchain", "edit_candidate_failed",
+                f"Election {election['onchain_id']}: editCandidate "
+                f"failed: {exc}", status="error")
+        return False, f"Contract rejected: {_plain_revert(exc)}", ""
+
+
+def remove_candidate_onchain(svc, election, candidate_id) -> tuple:
+    """Call VotingContract.removeCandidate signed by the Admin
+    wallet (audit fix: removals used to be local-only). The contract
+    marks the candidate inactive; the caller deletes the local row
+    only on success. Returns (ok, msg, tx)."""
+    from services import security_log as _sl
+    contract, err_msg = _candidate_chain_guard(svc, election, "remove")
+    if contract is None:
+        _sl.log("Blockchain", "remove_candidate_failed",
+                f"Election {election['onchain_id']}: {err_msg}",
+                status="error")
+        return False, err_msg, ""
+    try:
+        fn = contract.functions.removeCandidate(
+            election["onchain_id"], int(candidate_id))
+        tx = svc.send_transaction(fn, _owner_address(svc), _owner_key())
+        receipt = svc.wait_receipt(tx)
+        if getattr(receipt, "status", 1) != 1:
+            raise RuntimeError(f"removeCandidate reverted (tx {tx})")
+        _sl.log("Blockchain", "candidate_removed_onchain",
+                f"Election {election['onchain_id']}: candidate "
+                f"{candidate_id} removed on-chain.",
+                tx_hash=tx, status="ok")
+        return True, f"Candidate removed on-chain (tx {tx[:16]}...)", tx
+    except Exception as exc:
+        _sl.log("Blockchain", "remove_candidate_failed",
+                f"Election {election['onchain_id']}: removeCandidate "
+                f"failed: {exc}", status="error")
+        return False, f"Contract rejected: {_plain_revert(exc)}", ""
+
+
 def get_onchain_candidate_count(svc, election) -> int | None:
     """Return the on-chain candidate count, or None if unreachable."""
     if svc is None:
@@ -338,38 +503,134 @@ def list_elections(mode: str = None) -> list:
     return voting_db.get_elections(mode)
 
 
-# ---------------- Local Demo (V1, offline) ----------------
+def _unregistered_eligible_count(svc, election) -> int:
+    """How many voters eligible for THIS ballot are not registered
+    on-chain (audit fix: Start Voting pre-check). A voter is eligible
+    when his halqa for this ballot has candidates in this election
+    (or, with no candidates yet, when he has a halqa at all)."""
+    from services import voter_service
+    contract = svc.get_contract(election["contract_address"])
+    consts = {c["constituency"]
+              for c in voting_db.get_candidates(election["id"])}
+    count = 0
+    with voting_db.get_connection() as conn:
+        voters = conn.execute("SELECT * FROM voters").fetchall()
+    for voter in voters:
+        halqa = voter_service.halqa_for_ballot(
+            voter["constituency"],
+            voter["provincial_constituency"]
+            if "provincial_constituency" in voter.keys() else "",
+            election["ballot_type"])
+        if consts:
+            if halqa not in consts:
+                continue
+        elif halqa == "NO-HALQA":
+            continue
+        wallet = voting_db.get_wallet(voter["id"])
+        registered = False
+        if wallet is not None:
+            try:
+                registered = bool(contract.functions.isRegistered(
+                    wallet["address"]).call())
+            except Exception:
+                registered = False
+        if not registered:
+            count += 1
+    return count
+
+
 def start_election(election_id: int) -> tuple:
-    """Local: mark active. Sepolia: call setPhase(Voting) on-chain."""
+    """Sepolia: call setPhase(Voting) on-chain - but only once every
+    eligible voter is registered on-chain (registration locks when
+    voting starts, so an unregistered voter discovered later could
+    never vote)."""
     election = voting_db.get_election(election_id)
     if not election:
         return False, "Election not found."
-    if config.normalize_mode(election["mode"]) == "sepolia":
-        return _sepolia_set_phase(election, "Voting")
-    if election["status"] == "closed":
-        return False, "A closed election cannot be restarted."
-    if not voting_db.get_candidates(election_id):
-        return False, "Add at least one candidate before starting."
-    return voting_db.set_election_status(election_id, "active")
+    if config.normalize_mode(election["mode"]) != "sepolia":
+        return False, ("This is a legacy local election; the local "
+                       "mode was removed and it cannot be started.")
+    if _active_svc is not None:
+        try:
+            unregistered = _unregistered_eligible_count(_active_svc,
+                                                        election)
+        except Exception:
+            unregistered = 0  # the phase call itself reports problems
+        if unregistered:
+            security_log.log(
+                "Blockchain", "start_blocked_unregistered",
+                f"Start Voting blocked for election {election_id}: "
+                f"{unregistered} eligible voter(s) are not "
+                "registered on-chain.", status="warn")
+            return False, (f"Start Voting blocked: {unregistered} "
+                           "eligible voter(s) are not registered "
+                           "on-chain yet. Run wallet provisioning "
+                           "first - registration is impossible after "
+                           "voting starts.")
+    return _sepolia_set_phase(election, "Voting")
 
 
 def stop_election(election_id: int) -> tuple:
-    """Local: close. Sepolia: start the Reveal phase (not final close)."""
+    """Sepolia: start the Reveal phase (not the final close)."""
     election = voting_db.get_election(election_id)
     if not election:
         return False, "Election not found."
-    if config.normalize_mode(election["mode"]) == "sepolia":
-        return _sepolia_set_phase(election, "Reveal")
-    if election["status"] != "active":
-        return False, "Only an active election can be stopped."
-    return voting_db.set_election_status(election_id, "closed")
+    if config.normalize_mode(election["mode"]) != "sepolia":
+        return False, ("This is a legacy local election; the local "
+                       "mode was removed and it cannot be stopped.")
+    return _sepolia_set_phase(election, "Reveal")
 
 
-def finalize_sepolia(election_id: int) -> tuple:
-    """Sepolia: Reveal -> Closed (owner transition) then update local."""
+def unrevealed_commitment_count(election) -> int:
+    """Committed-but-unrevealed votes across BOTH paired records of
+    this on-chain election.
+
+    Audit-4 fix 2: counts ONLY rows that hold a real on-chain
+    commitment still waiting to be revealed - 'sending',
+    'committed', 'sent_unconfirmed' (a sent_unconfirmed commit may
+    already be on chain, audit-3 fix 1) and 'reveal_failed' (the
+    commit landed but its reveal failed, audit-4 fix 2). A plain
+    'failed' row is a vote submission whose commit never landed or
+    reverted - there is no commitment on chain for it - so it no
+    longer blocks Finalize."""
+    total = 0
+    for rec in _paired_records(election):
+        for row in voting_db.get_pending_reveals(rec["id"]):
+            if row["status"] in ("sending", "committed",
+                                 "sent_unconfirmed", "reveal_failed"):
+                total += 1
+    return total
+
+
+def finalize_sepolia(election_id: int, force: bool = False) -> tuple:
+    """Sepolia: Reveal -> Closed (owner transition) then update local.
+
+    Guard (audit fix): while committed-but-unrevealed votes exist,
+    Finalize is BLOCKED - closing would erase those votes from the
+    count forever. It proceeds only when the caller passes
+    force=True, which the Admin UI sets solely after the admin
+    confirms the override in its warning dialog. There is no silent
+    path past this guard."""
     election = voting_db.get_election(election_id)
     if not election or config.normalize_mode(election["mode"]) != "sepolia":
         return False, "Not a Sepolia election."
+    unrevealed = unrevealed_commitment_count(election)
+    if unrevealed and not force:
+        security_log.log(
+            "Blockchain", "finalize_blocked",
+            f"Finalize blocked for election {election_id}: "
+            f"{unrevealed} committed vote(s) have not been revealed "
+            "and counted yet.", status="warn")
+        return False, (f"Finalize blocked: {unrevealed} committed "
+                       "vote(s) have not been revealed and counted "
+                       "yet. Run Reveal & Count first - closing now "
+                       "would leave those votes uncounted.")
+    if unrevealed and force:
+        security_log.log(
+            "Blockchain", "finalize_forced",
+            f"Finalize FORCED for election {election_id} with "
+            f"{unrevealed} unrevealed commitment(s), after the "
+            "admin's explicit confirmation.", status="warn")
     return _sepolia_set_phase(election, "Closed")
 
 
@@ -417,8 +678,7 @@ def _sepolia_set_phase(election, new_phase) -> tuple:
                            "the Sepolia election while connected so "
                            "createElection is sent.")
         return False, f"Contract phase change failed: {_plain_revert(exc)}"
-    voting_db.set_election_status(election["id"],
-                                  _status_for_phase(new_phase))
+    _set_status_for_records(election, _status_for_phase(new_phase))
     security_log.log("Blockchain", "phase_changed",
                      f"Contract phase -> {new_phase}", tx_hash=tx,
                      status="ok")
@@ -431,7 +691,10 @@ def _phase_to_int(name: str) -> int:
 
 
 def _status_for_phase(name: str) -> str:
-    return {"Setup": "pending", "Voting": "active", "Reveal": "active",
+    # H7: Reveal is its OWN local status - mapping it to "active"
+    # made the website believe voting was still open while the
+    # contract was already in the Reveal phase.
+    return {"Setup": "pending", "Voting": "active", "Reveal": "reveal",
             "Closed": "closed"}[name]
 
 
@@ -510,8 +773,7 @@ def sync_contract_phase(election_id: int) -> tuple:
         phase = contract.functions.getPhase(
             election["onchain_id"]).call()
         name = ["Setup", "Voting", "Reveal", "Closed"][phase]
-        voting_db.set_election_status(election["id"],
-                                      _status_for_phase(name))
+        _set_status_for_records(election, _status_for_phase(name))
         return True, f"Contract phase is {name}; local status updated."
     except Exception as exc:
         return False, f"Could not read contract phase: {exc}"
@@ -526,7 +788,8 @@ def election_stats(election_id: int) -> dict:
     constituencies = sorted({c["constituency"] for c in candidates})
     with voting_db.get_connection() as conn:
         total = conn.execute(
-            "SELECT COUNT(*) AS n FROM votes WHERE election_id=?",
+            "SELECT COUNT(*) AS n FROM pending_reveals"
+            " WHERE election_id=? AND status='revealed'",
             (election_id,)).fetchone()["n"]
         # Eligible voters = registered voters whose constituency has
         # candidates in this election.
@@ -541,15 +804,13 @@ def election_stats(election_id: int) -> dict:
 
 
 def verify_blockchain() -> tuple:
-    """Validate the local ledger (still used by Local Demo mode)."""
-    blocks = voting_db.get_ledger_blocks()
-    if not blocks:
-        return True, "Ledger is empty (no votes cast yet) - trivially valid."
-    valid, error = blockchain.validate_chain(blocks)
-    if valid:
-        return True, (f"Ledger is VALID: {len(blocks)} block(s), all hashes"
-                      " and previous-hash links verified.")
-    return False, f"LEDGER INVALID: {error}"
+    """The V1 local ledger was removed with local mode. Sepolia
+    elections are verified against the contract instead - see
+    verify_deployed_contract()."""
+    return False, ("The local ledger no longer exists: the local "
+                   "mode was removed. Sepolia elections are "
+                   "verified on-chain (Blockchain Controls -> "
+                   "Verify Contract).")
 
 
 def verify_deployed_contract(election_id: int) -> tuple:

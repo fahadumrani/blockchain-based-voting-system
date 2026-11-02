@@ -95,12 +95,13 @@ def main():
     check("a voter who has NOT voted gets no badge (redirected)",
           resp.status_code == 302 and "/badge" not in resp.headers.get("Location", ""))
 
-    with voting_db.get_connection() as conn:
-        conn.execute(
-            "INSERT INTO votes (election_id, candidate_id, voter_id,"
-            " receipt) VALUES (?,?,?,?)",
-            (eid, cand["id"], fahad["id"], "badge-receipt-1"))
-        conn.commit()
+    # A vote is now a committed Sepolia commitment: the encrypted
+    # pending-reveal row is what earns the badge (the local votes
+    # table was removed with local mode).
+    ok_pr, _m = voting_db.add_pending_reveal(
+        eid, fahad["id"], "NA", "encrypted-blob", "ab" * 32,
+        "0xtxhash", status="committed")
+    assert ok_pr, _m
     resp = client.get(f"/badge/{eid}")
     if pillow_here:
         check("after voting, the badge downloads as a PNG",

@@ -4,8 +4,8 @@ REM  V2 launcher - Admin desktop app (elections + blockchain)
 REM  Sepolia mode additionally needs a local .env file with:
 REM    VOTING_ADMIN_KEY (Admin wallet private key, 0x-prefixed)
 REM    VOTING_KEY       (encryption key for voter wallet secrets)
-REM  Copy .env.example to .env and fill it in. Local Demo mode
-REM  works without any .env file.
+REM  Copy .env.example to .env and fill it in. Elections are
+REM  Sepolia-only - the .env file is required.
 REM ============================================================
 title Blockchain Voting Prototype V2 - Admin Desktop App
 cd /d "%~dp0"

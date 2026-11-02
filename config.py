@@ -1,7 +1,9 @@
 """Central configuration for the Blockchain Voting Prototype.
 
-All tunable settings live here so future features (SMS OTP, blockchain
+All tunable settings live here so future features (blockchain
 networking, etc.) can be added without touching application code.
+Elections are Sepolia-only: the old local/offline mode was removed
+entirely (2026-11-02 audit fix pass); see DEFAULT_MODE below.
 """
 import os
 
@@ -87,6 +89,37 @@ def _secret_key() -> str:
 
 SECRET_KEY = _secret_key()
 
+# --- CNIC hash key (H6) ---
+# CNIC hashes are HMAC-SHA256 keyed by a secret (see
+# nadra_db.hash_cnic) so the small CNIC space cannot be brute-forced
+# from a leaked database. The key comes from the CNIC_HASH_KEY
+# environment variable, else a generated key persisted in
+# data/.hash_key - exactly like the Flask secret above. The file is
+# machine-local: never ship it in the project zip or on GitHub.
+CNIC_HASH_KEY_PATH = os.path.join(DATA_DIR, ".hash_key")
+
+
+def cnic_hash_key() -> bytes:
+    env = os.environ.get("CNIC_HASH_KEY", "").strip()
+    if env:
+        return env.encode("utf-8")
+    try:
+        with open(CNIC_HASH_KEY_PATH, "r", encoding="utf-8") as fh:
+            saved = fh.read().strip()
+        if saved:
+            return saved.encode("utf-8")
+    except OSError:
+        pass
+    import secrets as _secrets
+    value = _secrets.token_hex(32)
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(CNIC_HASH_KEY_PATH, "w", encoding="utf-8") as fh:
+            fh.write(value)
+    except OSError:
+        pass
+    return value.encode("utf-8")
+
 # --- Desktop app logins ---
 # Both desktop apps (NADRA and Admin) are face-only; there
 # are no password credentials anywhere in the system.
@@ -95,14 +128,12 @@ SECRET_KEY = _secret_key()
 MIN_VOTER_AGE = 18
 BALLOT_TYPES = ("NA", "PA")  # National Assembly / Provincial Assembly
 
-# --- Blockchain demo settings (local demo ledger) ---
-LEDGER_DIFFICULTY = 2  # number of leading zeros required in proof-of-work hash
-
 # --- Sepolia Mode (V2) ---
-# The application runs in exactly one of two modes (selected in the Admin
-# app): 'local' (V1 offline ledger, always works) or 'sepolia' (real Smart
-# Contract on Ethereum Sepolia). Modes are never mixed.
-DEFAULT_MODE = "local"
+# Elections are Sepolia-only. The old 'local' offline mode (V1 ledger)
+# was removed entirely in the 2026-11-02 audit fix pass: no new local
+# election can be created anywhere. The DB keeps its mode column so
+# legacy 'local' rows stay readable as history only.
+DEFAULT_MODE = "sepolia"
 SEPOLIA_CHAIN_ID = 11155111
 SEPOLIA_EXPLORER = "https://sepolia.etherscan.io/tx"
 # Free RPC endpoints; override via the SEPOLIA_RPC_URL environment variable
@@ -117,16 +148,19 @@ SEPOLIA_RPC_URL = os.environ.get("SEPOLIA_RPC_URL", "").strip() \
 # both read it from here).
 VOTER_FUNDING_WEI = 10 ** 16  # 0.01 SepoliaETH
 
-# Canonical election modes. The Admin UI offers "Local"/"Sepolia" but the
-# stored value is ALWAYS the lowercase canonical form, so the two modes
-# can never split by case (e.g. 'Sepolia' vs 'sepolia').
+# Canonical election modes: new elections are always 'sepolia'. The
+# 'local' value remains recognized ONLY so legacy rows created before
+# the local engine was removed still canonicalize when read. The
+# stored value is ALWAYS the lowercase canonical form, so the two
+# modes can never split by case (e.g. 'Sepolia' vs 'sepolia').
 ELECTION_MODES = ("local", "sepolia")
 
 
 def normalize_mode(mode) -> str:
     """Canonicalize an election mode from any UI casing.
 
-    'Sepolia', ' sepolia ', 'SEPOLIA' -> 'sepolia'; 'Local' -> 'local'.
+    'Sepolia', ' sepolia ', 'SEPOLIA' -> 'sepolia'; 'Local' -> 'local'
+    (legacy rows only - creation is Sepolia-only).
     Returns '' for values that are not a valid mode, so callers can reject
     them instead of silently coercing. Every mode read/write path uses
     this, so the two modes can never diverge by case again.

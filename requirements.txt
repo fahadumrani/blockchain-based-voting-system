@@ -2,3 +2,8 @@ flask>=3.0
 web3>=7.0
 py-solc-x>=2.0
 cryptography>=42.0
+# Face verification (CNIC + face login for the website and both
+# desktop apps): DeepFace pulls in its own model stack.
+deepface>=0.0.93
+opencv-python>=4.8
+Pillow>=10.0

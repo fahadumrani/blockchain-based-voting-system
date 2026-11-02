@@ -39,6 +39,7 @@ def init_db() -> None:
     ensure_photo_column()
     ensure_provincial_column()
     ensure_officer_table()
+    ensure_officer_recovery_table()
 
 
 _photo_column_ready = False
@@ -94,10 +95,14 @@ def photos_dir() -> str:
 
 
 def photo_abspath(photo_path: str):
-    """Absolute path for a stored photo file name, or None."""
+    """Absolute path for a stored photo file name, or None.
+
+    Only the base name is used (L9): a stored value can never escape
+    the photos directory."""
     if not photo_path:
         return None
-    return os.path.join(config.NADRA_PHOTOS_DIR, photo_path)
+    return os.path.join(config.NADRA_PHOTOS_DIR,
+                        os.path.basename(photo_path))
 
 
 def set_citizen_photo(citizen_id: int, photo_path: str) -> None:
@@ -232,6 +237,205 @@ def attach_officer_photo(source_path: str) -> tuple:
     return True, "Officer photo recorded."
 
 
+def officer_cnic():
+    """The officer's CNIC, or None when it cannot be determined.
+
+    The officer is a NADRA citizen: the CNIC is resolved from the
+    citizens register as the UNIQUE citizen whose full name matches
+    the officer record's name. None when there is no officer record,
+    or when the name match is missing or ambiguous - recovery then
+    refuses rather than guessing (audit-3 fix 8).
+    """
+    officer = get_officer()
+    if not officer or not (officer.get("name") or "").strip():
+        return None
+    name = officer["name"].strip()
+    matches = [c for c in get_all_citizens()
+               if (c["full_name"] or "").strip() == name]
+    if len(matches) != 1:
+        return None
+    return matches[0]["cnic"]
+
+
+# ---------------- Officer recovery code (audit-4 fix 3) ----------------
+# The officer photograph recovery used to rest on the officer's
+# CNIC alone - but a CNIC is semi-public (it is printed in this
+# very register), so anyone with machine access who knew it could
+# replace the officer's photograph with their own. The recovery
+# CODE is a secret the officer chooses at enrollment: it is stored
+# ONLY as a salted PBKDF2 hash in nadra.db (never plaintext), and
+# it is NOT a login credential - login stays face-only; the code
+# is used for photograph recovery and nothing else.
+
+RECOVERY_CODE_MIN_LEN = 8
+_RECOVERY_PBKDF2_ROUNDS = 200_000
+
+OFFICER_RECOVERY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS officer_recovery (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    code_salt TEXT NOT NULL DEFAULT '',
+    code_hash TEXT NOT NULL DEFAULT ''
+);
+"""
+
+
+def ensure_officer_recovery_table() -> None:
+    """Create the single-row officer recovery-code table if missing.
+
+    Idempotent, same pattern as ensure_officer_table()."""
+    with get_connection() as conn:
+        conn.executescript(OFFICER_RECOVERY_SCHEMA)
+
+
+def officer_recovery_code_is_set() -> bool:
+    """True when the officer has set a recovery code."""
+    ensure_officer_recovery_table()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT code_salt, code_hash FROM officer_recovery"
+            " WHERE id = 1").fetchone()
+    return bool(row and row["code_salt"] and row["code_hash"])
+
+
+def _recovery_code_digest(code: str, salt: bytes) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256", (code or "").encode("utf-8"), salt,
+        _RECOVERY_PBKDF2_ROUNDS).hex()
+
+
+def set_officer_recovery_code(code: str) -> tuple:
+    """Set (or change) the officer's recovery code.
+
+    Only a salted PBKDF2 hash is stored; the code itself is never
+    written anywhere. Returns (ok, message)."""
+    import secrets as _secrets
+    code = code or ""
+    if len(code) < RECOVERY_CODE_MIN_LEN:
+        return False, (f"The recovery code must be at least "
+                       f"{RECOVERY_CODE_MIN_LEN} characters long.")
+    ensure_officer_recovery_table()
+    salt = _secrets.token_bytes(16)
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO officer_recovery (id, code_salt, code_hash)"
+            " VALUES (1, ?, ?)"
+            " ON CONFLICT(id) DO UPDATE SET"
+            " code_salt = excluded.code_salt,"
+            " code_hash = excluded.code_hash",
+            (salt.hex(), _recovery_code_digest(code, salt)))
+    return True, "Recovery code recorded (stored only as a hash)."
+
+
+def verify_officer_recovery_code(code: str) -> bool:
+    """True when `code` matches the stored recovery-code hash.
+
+    False when no code is set (there is nothing to match against)
+    and when the code is wrong; the two cases are deliberately not
+    distinguished to callers beyond officer_recovery_code_is_set().
+    """
+    import hmac as _hmac
+    ensure_officer_recovery_table()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT code_salt, code_hash FROM officer_recovery"
+            " WHERE id = 1").fetchone()
+    if not row or not row["code_salt"] or not row["code_hash"]:
+        return False
+    try:
+        salt = bytes.fromhex(row["code_salt"])
+    except ValueError:
+        return False
+    return _hmac.compare_digest(
+        _recovery_code_digest(code or "", salt), row["code_hash"])
+
+
+def recover_officer_photo(cnic_input: str, source_path: str,
+                          recovery_code: str = None) -> tuple:
+    """Guarded recovery of a MISSING officer photograph file
+    (audit-3 fix 8, strengthened by audit-4 fix 3).
+
+    Reachable ONLY when an officer record exists AND its photograph
+    file is missing or unreadable - the one state in which face
+    login can never pass and (by the H8 rule) enrollment must stay
+    closed. The operator must type the officer's CNIC; it is
+    compared, normalized, against the officer's own record. When a
+    recovery code has been set (audit-4 fix 3), the correct code is
+    ALSO required - the CNIC alone is semi-public and is no longer
+    enough. Legacy records with no code set may still recover with
+    the CNIC alone (loudly logged), and the caller must then make
+    the officer set a code. This function can NEVER create an
+    officer identity or a second officer row, and NEVER changes
+    the officer's name - it only restores the photograph of the
+    EXISTING record. Every attempt, successful or refused, is
+    written to the Security & Log. Returns (ok, message).
+    """
+    try:
+        from services import security_log as _sec_log
+    except Exception:
+        _sec_log = None
+
+    def _log(event, message, status):
+        if _sec_log is not None:
+            try:
+                _sec_log.log("NADRA", event, message, status=status)
+            except Exception:
+                pass
+
+    officer = get_officer()
+    if officer is None:
+        return False, ("No officer record exists. Photograph "
+                       "recovery is not available - use the "
+                       "first-time setup to enroll the officer.")
+    if officer_photo_abspath() is not None:
+        return False, ("The officer photograph is present and "
+                       "readable. Recovery is only available when "
+                       "the photograph file is missing.")
+    expected = officer_cnic()
+    typed = normalize_cnic(cnic_input)
+    if expected is None or typed is None \
+            or typed != normalize_cnic(expected):
+        _log("officer_photo_recovery_failed",
+             "Officer photograph recovery REFUSED: the CNIC "
+             "entered does not match the officer record.",
+             "warn")
+        return False, ("The CNIC entered does not match the "
+                       "officer record. Recovery refused.")
+    if officer_recovery_code_is_set():
+        # Audit-4 fix 3: a set recovery code is MANDATORY - CNIC
+        # knowledge alone (semi-public) no longer restores the
+        # photograph of record.
+        if not recovery_code:
+            _log("officer_photo_recovery_failed",
+                 "Officer photograph recovery REFUSED: a recovery "
+                 "code is set for this officer but none was "
+                 "entered.", "warn")
+            return False, ("A recovery code is set for the "
+                           "officer. Please enter it to recover "
+                           "the photograph.")
+        if not verify_officer_recovery_code(recovery_code):
+            _log("officer_photo_recovery_failed",
+                 "Officer photograph recovery REFUSED: the "
+                 "recovery code entered is incorrect.", "warn")
+            return False, ("The recovery code entered is "
+                           "incorrect. Recovery refused.")
+    ok, msg = attach_officer_photo(source_path)
+    if not ok:
+        _log("officer_photo_recovery_failed",
+             "Officer photograph recovery failed while saving the "
+             f"new photograph: {msg}", "error")
+        return False, msg
+    _how = ("the officer CNIC and recovery code matched"
+            if officer_recovery_code_is_set() else
+            "the officer CNIC matched (LEGACY recovery: no "
+            "recovery code was set yet)")
+    _log("officer_photo_recovered",
+         "WARNING: the officer photograph was replaced through "
+         "the guarded recovery path (the officer record existed, "
+         f"its photograph file was missing, and {_how}).", "warn")
+    return True, ("Officer photograph recovered. This recovery "
+                  "has been recorded in the Security & Log.")
+
+
 def normalize_cnic(raw) -> str | None:
     """The one canonical CNIC form: 13 digits hyphenated 5-7-1.
 
@@ -263,10 +467,40 @@ def hash_cnic(cnic: str) -> str:
     """Used by the voting system so raw CNICs never sit in voting.db.
 
     The CANONICAL CNIC is hashed, so the hash is identical whether
-    the CNIC was typed with hyphens or without.
+    the CNIC was typed with hyphens or without. The hash is
+    HMAC-SHA256 keyed by a machine-local secret (audit fix H6): the
+    CNIC space is small enough that an UNSALTED hash of a leaked
+    database could be brute-forced, a keyed one cannot.
     """
+    import hmac as _hmac
     canonical = normalize_cnic(cnic) or str(cnic or "").strip()
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return _hmac.new(config.cnic_hash_key(),
+                     canonical.encode("utf-8"),
+                     hashlib.sha256).hexdigest()
+
+
+def _remove_voter_rows(cnic_hash: str) -> None:
+    """Remove the orphaned voter account (and its wallet / pending
+    reveal rows) from voting.db when a citizen leaves NADRA (L6)."""
+    import sqlite3 as _sqlite3
+    try:
+        vconn = _sqlite3.connect(config.VOTING_DB_PATH)
+        try:
+            row = vconn.execute(
+                "SELECT id FROM voters WHERE cnic_hash=?",
+                (cnic_hash,)).fetchone()
+            if row:
+                vconn.execute("DELETE FROM pending_reveals"
+                              " WHERE voter_id=?", (row[0],))
+                vconn.execute("DELETE FROM wallets WHERE voter_id=?",
+                              (row[0],))
+                vconn.execute("DELETE FROM voters WHERE id=?",
+                              (row[0],))
+            vconn.commit()
+        finally:
+            vconn.close()
+    except Exception:
+        pass  # voting.db may not exist yet; nothing to clean
 
 
 def _validate(cnic: str, full_name: str, dob: str, mobile: str,
@@ -279,10 +513,13 @@ def _validate(cnic: str, full_name: str, dob: str, mobile: str,
     if not constituency.strip():
         return "The national constituency is required."
     try:
+        import datetime as _dt
         year, month, day = (int(p) for p in dob.split("-"))
-        if not (1900 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31):
+        _dt.date(year, month, day)  # rejects 31 Feb and other
+        # impossible calendar dates, not just out-of-range numbers
+        if not (1900 <= year <= 2100):
             return "Date of birth must be a valid date (YYYY-MM-DD)."
-    except ValueError:
+    except (ValueError, OverflowError):
         return "Date of birth must be in YYYY-MM-DD format."
     prov = (provincial or "").strip().upper()
     if prov and not prov.startswith(("PA-", "PB-", "PS-", "PK-")):
@@ -357,6 +594,14 @@ def update_citizen(citizen_id: int, cnic: str, full_name: str, dob: str,
                     provincial_constituency)
     if err:
         return False, err
+    old = None
+    try:
+        ensure_photo_column()
+        with get_connection() as conn:
+            old = conn.execute("SELECT * FROM citizens WHERE id=?",
+                               (citizen_id,)).fetchone()
+    except Exception:
+        old = None
     try:
         with get_connection() as conn:
             cur = conn.execute(
@@ -370,13 +615,54 @@ def update_citizen(citizen_id: int, cnic: str, full_name: str, dob: str,
             )
             if cur.rowcount == 0:
                 return False, "Record not found."
+        # L6: if the CNIC changed, the photo file is named after the
+        # CNIC - rename it to the new CNIC, and drop the voter account
+        # keyed by the OLD CNIC hash (the next NADRA sync recreates it
+        # under the new CNIC).
+        if old is not None:
+            new_canonical = normalize_cnic(cnic)
+            if old["cnic"] != new_canonical:
+                _remove_voter_rows(hash_cnic(old["cnic"]))
+                old_photo = old["photo_path"] or ""
+                if old_photo:
+                    src = photo_abspath(old_photo)
+                    ext = os.path.splitext(old_photo)[1] or ".jpg"
+                    new_name = f"{new_canonical}{ext}"
+                    dst = os.path.join(config.NADRA_PHOTOS_DIR, new_name)
+                    try:
+                        if src and os.path.exists(src):
+                            os.replace(src, dst)
+                        set_citizen_photo(citizen_id, new_name)
+                    except OSError:
+                        pass
         return True, "Citizen record updated."
     except sqlite3.IntegrityError:
         return False, "Another citizen is already registered with this CNIC."
 
 
 def delete_citizen(citizen_id: int) -> tuple:
+    # L6: capture the record first so its photo file and its voter
+    # account do not outlive the citizen.
+    old = None
+    try:
+        ensure_photo_column()
+        with get_connection() as conn:
+            old = conn.execute("SELECT * FROM citizens WHERE id=?",
+                               (citizen_id,)).fetchone()
+    except Exception:
+        old = None
     with get_connection() as conn:
         cur = conn.execute("DELETE FROM citizens WHERE id=?", (citizen_id,))
-        return (True, "Citizen record deleted.") if cur.rowcount else \
-            (False, "Record not found.")
+        deleted = cur.rowcount
+    if not deleted:
+        return False, "Record not found."
+    if old is not None:
+        _remove_voter_rows(hash_cnic(old["cnic"]))
+        if old["photo_path"]:
+            try:
+                path = photo_abspath(old["photo_path"])
+                if path and os.path.exists(path):
+                    os.remove(path)
+            except OSError:
+                pass
+    return True, "Citizen record deleted."

@@ -56,6 +56,19 @@ def _detect_face(deepface, path):
     return None
 
 
+def _count_faces(deepface, path):
+    """How many faces the first working detector finds in path
+    (0 when no detector finds any)."""
+    for backend in DETECTOR_BACKENDS:
+        try:
+            faces = deepface.extract_faces(
+                path, detector_backend=backend, enforce_detection=True)
+            return len(faces)
+        except Exception:
+            continue
+    return 0
+
+
 # A live photo whose average brightness is below this is reported as
 # too_dark (the real reason) instead of a vague "no face". Measured
 # calibration 2026-10-31: normal room photos score 179-192, a
@@ -92,6 +105,7 @@ def verify_against_nadra_photo(nadra_photo_path, live_image_bytes):
     Returns (ok, detail). detail is a short machine-readable string:
       "match:distance=0.1234"   - same person; login may proceed
       "no_match:distance=0.98"  - a different person
+      "multiple_faces:live"     - MORE THAN ONE face in the live photo
       "no_face:live"            - no face detected in the live photo
       "no_face:nadra"           - no face detected in the NADRA photo
       "no_face:unknown"         - detection passed, verify still failed
@@ -129,6 +143,10 @@ def verify_against_nadra_photo(nadra_photo_path, live_image_bytes):
 
         if _detect_face(DeepFace, live_path) is None:
             return False, "no_face:live"
+        if _count_faces(DeepFace, live_path) > 1:
+            # A login photo must show exactly ONE person (audit fix):
+            # with two faces present the match could belong to either.
+            return False, "multiple_faces:live"
         if _detect_face(DeepFace, nadra_copy) is None:
             return False, "no_face:nadra"
 

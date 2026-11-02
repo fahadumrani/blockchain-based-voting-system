@@ -27,6 +27,28 @@ ARTIFACT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "scripts", "artifacts", "VotingContract.json")
 DEFAULT_RPC = "https://sepolia.drpc.org"  # free public endpoint (drpc)
 
+class BroadcastUncertainError(Exception):
+    """A signed transaction was handed to the node, but the
+    broadcast's response never came back (audit-4 fix 1).
+
+    The transaction MAY already be on the chain - its hash is
+    known locally before broadcast, because a transaction hash is
+    simply keccak256 of the signed transaction - so this exception
+    CARRIES that hash (``.tx_hash``) and the caller must treat the
+    outcome as UNKNOWN (reconcile with the chain later), never as
+    a plain send failure: marking it "failed" and resending could
+    strand or double-submit a vote that actually landed.
+    """
+
+    def __init__(self, tx_hash: str, cause: Exception = None):
+        self.tx_hash = tx_hash
+        detail = f" caused by: {cause}" if cause is not None else ""
+        super().__init__(
+            f"Transaction {tx_hash} was broadcast but the node's "
+            f"response was lost; its on-chain outcome is "
+            f"unknown.{detail}")
+
+
 GAS_MARGIN = 1.15   # 15% safety margin above estimate
 FUNDING_MARGIN = 1.5  # safety margin applied to the per-voter funding amount
 DEFAULT_TIMEOUT = 180  # seconds to wait for a Sepolia receipt
@@ -156,7 +178,31 @@ class Web3Service:
                 {"from": from_addr, "data": factory.bytecode}) + 500_000)
             tx_hash = Web3.to_hex(factory.constructor().transact(
                 {"from": from_addr, "gas": est}))
-        return self.wait_receipt(tx_hash).contractAddress, tx_hash
+        receipt = self.wait_receipt(tx_hash)
+        # Audit-3 fix 6: a mined deployment is not automatically a
+        # SUCCESSFUL one - never report a failed/empty deployment
+        # as a contract address.
+        status = getattr(receipt, "status", None)
+        address = getattr(receipt, "contractAddress", None)
+        if status != 1 or not address:
+            raise RuntimeError(
+                f"Contract deployment transaction {tx_hash} failed "
+                f"on chain (receipt status {status}); no contract "
+                "was deployed.")
+        try:
+            code = self.w3.eth.get_code(
+                Web3.to_checksum_address(address))
+        except Exception as exc:
+            raise RuntimeError(
+                f"Deployment transaction {tx_hash} mined, but the "
+                f"contract code at {address} could not be verified: "
+                f"{exc}")
+        if not code or len(code) <= 2:
+            raise RuntimeError(
+                f"Deployment transaction {tx_hash} mined, but no "
+                f"contract code exists at {address}; treating the "
+                "deployment as failed.")
+        return address, tx_hash
 
     def code_exists(self, address: str) -> bool:
         if not self.is_connected():
@@ -199,13 +245,36 @@ class Web3Service:
                 base["gasPrice"] = self.w3.eth.gas_price
             built = fn.build_transaction(base)
             signed = self.w3.eth.account.sign_transaction(built, private_key)
-            return Web3.to_hex(self.w3.eth.send_raw_transaction(
-                signed.raw_transaction))
+            # Audit-4 fix 1: the transaction hash is FULLY determined
+            # by the signed transaction (keccak256 of it), so compute
+            # it BEFORE broadcasting. If the node's response is lost
+            # after it accepted the transaction, the caller still gets
+            # the real hash - via BroadcastUncertainError - and can
+            # reconcile instead of stranding the vote.
+            tx_hash = Web3.to_hex(self.w3.keccak(signed.raw_transaction))
+            try:
+                self.w3.eth.send_raw_transaction(signed.raw_transaction)
+            except Exception as exc:
+                raise BroadcastUncertainError(tx_hash, exc) from exc
+            return tx_hash
         return Web3.to_hex(fn.transact({"from": from_addr}))
 
     def wait_receipt(self, tx_hash: str, timeout: int = None):
         return self.w3.eth.wait_for_transaction_receipt(
             tx_hash, timeout=timeout or self.timeout)
+
+    def get_receipt_by_hash(self, tx_hash: str):
+        """The mined receipt for a transaction, or None.
+
+        None means 'no receipt is available': the transaction is
+        still pending, unknown to this node, or was dropped. It does
+        NOT prove the transaction failed - that distinction is what
+        commit-timeout recovery is built on (audit-3 fix 1).
+        """
+        try:
+            return self.w3.eth.get_transaction_receipt(tx_hash)
+        except Exception:
+            return None
 
     def send_value(self, from_addr: str, to_addr: str, value_wei: int,
                    private_key: str = None) -> str:

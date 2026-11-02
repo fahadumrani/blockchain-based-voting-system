@@ -28,6 +28,15 @@ if config.WEB_BEHIND_PROXY:
                             x_host=1)
 
 
+@app.after_request
+def _security_headers(response):
+    """Basic hardening headers on every response (audit fix L8)."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
 def _current_voter():
     vid = session.get("voter_id")
     if not vid:
@@ -87,6 +96,23 @@ def login():
     # photo (voter_service.login_with_face). There is no password.
     if request.method == "POST":
         if not _csrf_valid():
+            # Audit-3 fix 4: EVERY login attempt belongs in the
+            # Security & Log - including one rejected for a bad CSRF
+            # token, which returns before login_with_face can log
+            # it. Only the keyed CNIC HASH is recorded, never the
+            # raw CNIC. Logging must never break the response.
+            try:
+                from database import nadra_db
+                from services import security_log
+                _cnic = (request.form.get("cnic") or "").strip()
+                security_log.log(
+                    "Website", "login_csrf_rejected",
+                    "Login request rejected: invalid or missing "
+                    "CSRF token.", status="warn",
+                    cnic_hash=nadra_db.hash_cnic(_cnic)
+                    if _cnic else "")
+            except Exception:
+                pass
             flash("Session expired. Please try again.", "error")
             return redirect(url_for("login"))
         photo = _live_photo_bytes()
@@ -95,6 +121,10 @@ def login():
         if error:
             flash(error, "error")
         else:
+            # Rotate the session id at login (L8): drop everything
+            # the anonymous session carried, then start the voter's
+            # authenticated session fresh.
+            session.clear()
             session["voter_id"] = voter["id"]
             session["constituency"] = voter["constituency"]
             return redirect(url_for("ballots"))
@@ -116,10 +146,10 @@ def ballots():
     from database import voting_db
     elections = [e for e in voting_db.get_elections()
                  if (config.normalize_mode(e["mode"]) or "") == "sepolia"]
-    with voting_db.get_connection() as conn:
-        my_votes = {row["election_id"]: row["receipt"] for row in
-                    conn.execute("SELECT election_id, receipt FROM votes"
-                                 " WHERE voter_id=?", (voter["id"],))}
+    my_votes = {row["election_id"]: row["commitment"] for row in
+                voting_db.get_pending_reveals()
+                if row["voter_id"] == voter["id"]
+                and row["status"] in ("committed", "revealed")}
     return render_template("ballot.html", voter=voter, elections=elections,
                            my_votes=my_votes, list_my_candidates=None)
 
@@ -145,8 +175,12 @@ def ballot(election_id):
         election["ballot_type"])
     candidates = voting_db.get_candidates(election_id, halqa)
     already = results_service.votes_recorded(election_id, voter["id"])
+    # Audit-3 fix 7: the ballot page heading and the no-candidates
+    # message must name THIS ballot's own halqa (the PA ballot shows
+    # the provincial halqa, not the session's NA constituency).
     return render_template("ballot.html", voter=voter, election=election,
                            candidates=candidates, already_voted=already,
+                           ballot_constituency=halqa,
                            my_votes=None, list_my_candidates=None)
 
 
@@ -177,9 +211,8 @@ def vote(election_id):
         voter["id"], halqa, election_id, candidate_id)
     flash(msg, "success" if ok else "error")
     if ok:
-        if isinstance(extra, dict):        # Sepolia mode -> commitment receipt
-            return redirect(url_for("receipt", r=extra["commitment"]))
-        return redirect(url_for("receipt", r=extra))     # local receipt code
+        # Sepolia commitment receipt, keyed by the on-chain commitment.
+        return redirect(url_for("receipt", r=extra["commitment"]))
     return redirect(url_for("ballot", election_id=election_id))
 
 
@@ -201,7 +234,7 @@ def receipt():
             return render_template(
                 "receipt.html",
                 vote={"election_id": row["election_id"],
-                      "receipt": "Commitment " + row["commitment"][:14] + "...",
+                      "receipt": "Commitment " + row["commitment"],
                       "created_at": row["created_at"],
                       "title": election["title"],
                       "ballot_type": row["ballot_type"],
@@ -213,19 +246,11 @@ def receipt():
                 sepolia_pending=pending,
                 etherscan=(f"{config.SEPOLIA_EXPLORER}/"
                            f"{row['commit_tx_hash']}"))
-    with voting_db.get_connection() as conn:
-        row = conn.execute(
-            "SELECT v.election_id, v.receipt, v.created_at, e.title, e.ballot_type,"
-            " c.name AS candidate, c.party, l.block_index, l.block_hash,"
-            " l.previous_hash FROM votes v JOIN elections e"
-            " ON e.id = v.election_id JOIN candidates c"
-            " ON c.id = v.candidate_id JOIN ledger l ON l.receipt = v.receipt"
-            " WHERE v.receipt=? AND v.voter_id=?",
-            (receipt_code, voter["id"])).fetchone()
-    if not row:
-        flash("Receipt not found.", "error")
-        return redirect(url_for("ballots"))
-    return render_template("receipt.html", vote=row)
+    # (The local-mode votes/ledger receipt lookup was removed with
+    # local mode; every receipt is a Sepolia commitment, handled
+    # above.)
+    flash("Receipt not found.", "error")
+    return redirect(url_for("ballots"))
 
 
 
@@ -244,18 +269,12 @@ def badge(election_id):
     if not election:
         abort(404)
     cast_on = None
-    with voting_db.get_connection() as conn:
-        row = conn.execute(
-            "SELECT created_at FROM votes WHERE election_id=?"
-            " AND voter_id=?", (election_id, voter["id"])).fetchone()
-    if row:
-        cast_on = row["created_at"]
-    else:
-        for pr in voting_db.get_pending_reveals():
-            if pr["election_id"] == election_id and \
-                    pr["voter_id"] == voter["id"]:
-                cast_on = pr["created_at"]
-                break
+    for pr in voting_db.get_pending_reveals():
+        if pr["election_id"] == election_id and \
+                pr["voter_id"] == voter["id"] and \
+                pr["status"] in ("committed", "revealed"):
+            cast_on = pr["created_at"]
+            break
     if not cast_on:
         flash("You have not voted in this election yet.", "error")
         return redirect(url_for("ballots"))
@@ -319,11 +338,16 @@ def results():
     elections = voting_db.get_elections()
     data = []
     for e in elections:
-        ok, res = results_service.results_for_election(e["id"])
+        # M11: visibility is decided BEFORE any chain query - an
+        # unpublished election must not trigger a contract read.
         visible = results_service.results_visible(e["id"])
+        if visible:
+            ok, res = results_service.results_for_election(e["id"])
+        else:
+            ok, res = False, None
         data.append({"election": dict(e), "visible": visible,
                      "results": res if (ok and visible) else None,
-                     "error": res if not ok else None})
+                     "error": res if (visible and not ok) else None})
     return render_template("results.html", data=data)
 
 

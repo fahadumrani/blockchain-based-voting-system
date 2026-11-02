@@ -2,6 +2,7 @@
 .env
 data/voter_keys.enc
 data/.secret_key
+data/.hash_key
 
 # Python
 __pycache__/

@@ -92,8 +92,8 @@ def main():
     with voting_db.get_connection() as conn:
         conn.execute(
             "INSERT INTO voters (cnic_hash, constituency,"
-            " provincial_constituency, password) VALUES (?,?,?,?)",
-            ("testhash", "NA-254", "PB-13", "x"))
+            " provincial_constituency) VALUES (?,?,?)",
+            ("testhash", "NA-254", "PB-13"))
         conn.commit()
     voter_id = voting_db.get_all_voters()[0]["id"]
     with client.session_transaction() as sess:
@@ -117,8 +117,13 @@ def main():
             return True
 
     ad.AdminLogin = _AutoLogin
-    ok, _ = voting_db.create_election("Admin Photo Test", "NA",
-                                      mode="local")
+    # Legacy local fixture row (raw insert - the storage API
+    # refuses local elections since the audit fix pass).
+    with voting_db.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO elections (title, ballot_type, mode)"
+            " VALUES (?, 'NA', 'local')", ("Admin Photo Test",))
+        conn.commit()
     eid2 = [e for e in voting_db.get_elections()
             if e["title"] == "Admin Photo Test"][0]["id"]
     src = os.path.join(_tmp, "myphoto.png")
@@ -136,6 +141,11 @@ def main():
         app.c_symbol.insert(0, "Star")
         app.c_const.insert(0, "NA-254")
         app.c_photo.insert(0, src)
+        # Symbol image is REQUIRED alongside the photo (audit fix).
+        _sym_src = os.path.join(_tmp, "sym.png")
+        with open(_sym_src, "wb") as fh:
+            fh.write(PNG_BYTES)
+        app.c_symbol_img.insert(0, _sym_src)
         app._add_candidate()
         rows = voting_db.get_candidates(eid2)
         check("Admin add stores the candidate", len(rows) == 1)

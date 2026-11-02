@@ -85,7 +85,8 @@ def guide_steps(election, cand_count=0, voters_total=0, wallets_ready=0,
         else:
             ph = ""
         add("provision", "Provision Voters", prov_done, ph, "bc")
-        add("start", "Start Voting", status in ("active", "closed"),
+        add("start", "Start Voting",
+            status in ("active", "reveal", "closed"),
             "In Blockchain Controls: click Connect, select this "
             "election, and press Start Voting.", "bc")
         add("stop_reveal", "Stop & Reveal", status == "closed",
@@ -152,7 +153,7 @@ def _capture_face_photo(parent):
     try:
         import cv2
     except ImportError as exc:
-        messagebox.showerror(
+        msg.showerror(
             "Camera Not Available",
             "OpenCV is required for live photo capture. Please run: "
             f"pip install opencv-python.\nError: {exc}")
@@ -167,7 +168,7 @@ def _capture_face_photo(parent):
         cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         cap.release()
-        messagebox.showerror(
+        msg.showerror(
             "Camera Could Not Be Opened",
             "The camera could not be opened. It may be switched off, "
             "or another application may be using it. Please release "
@@ -251,12 +252,22 @@ def _capture_face_photo(parent):
                 encoded, buf = cv2.imencode(".png", shown)
                 if encoded:
                     photo = tk.PhotoImage(
+                        master=win,
                         data=base64.b64encode(buf.tobytes())
                         .decode("ascii"))
                     view.configure(image=photo, width=480, height=360)
                     view.image = photo
-            except Exception:
-                pass
+            except Exception as exc:
+                if not state.get("display_warned"):
+                    state["display_warned"] = True
+                    print(f"[camera] preview display failed: {exc}")
+                    try:
+                        status.config(
+                            text="The live preview could not be "
+                                 "shown, but the camera is working - "
+                                 "press Capture Photo to continue.")
+                    except Exception:
+                        pass
         try:
             win.after(30, _tick)
         except tk.TclError:
@@ -276,10 +287,11 @@ class AdminLogin(tk.Tk):
     """Face-only login, exactly as in the NADRA application.
 
     The administrator's live face is matched against the NADRA
-    officer photograph (read-only). There is no password. If no
-    officer photograph exists, the window switches to a one-time
-    setup (enrollment) mode. Refused attempts are written to the
-    Security & Log.
+    officer photograph (read-only). There is no password and NO
+    enrollment in this app (audit fix H8): the officer is enrolled
+    once, in the NADRA application, and this app can never create
+    or overwrite the officer photograph. Refused attempts are
+    written to the Security & Log.
     """
 
     def __init__(self):
@@ -295,15 +307,19 @@ class AdminLogin(tk.Tk):
         tk.Label(self, text="Election Commission Admin",
                  font=("Segoe UI", 13, "bold"), fg="white", bg=HEADER,
                  pady=10).pack(fill="x")
-        self._setup_mode = nadra_db.officer_photo_abspath() is None
+        # H8: setup mode exists only while the officer TABLE is
+        # truly empty (a deleted photo file can never reopen
+        # enrollment). This app never enrolls: enrollment happens
+        # in the NADRA application first.
+        self._setup_mode = nadra_db.get_officer() is None
         if self._setup_mode:
             tk.Label(self, bg=APP_BG, wraplength=330, justify="center",
-                     text="First-time setup: no photograph has been "
-                          "recorded for the officer yet. Please use the "
-                          "button below to record your photograph; "
-                          "access to this application will thereafter "
-                          "be granted by face recognition.").pack(pady=(16, 4))
-            text = "Record Officer Photograph (Setup)"
+                     text="No officer has been enrolled yet. "
+                          "Enrollment is done in the NADRA "
+                          "application first: open the NADRA app, "
+                          "record the officer photograph there, and "
+                          "then return here to log in.").pack(pady=(16, 4))
+            text = "Log In with Face Recognition"
         else:
             tk.Label(self, bg=APP_BG, wraplength=330, justify="center",
                      text="Access to this application is granted "
@@ -316,9 +332,14 @@ class AdminLogin(tk.Tk):
 
     def _face_button(self):
         if self._setup_mode:
-            self._enroll()
-        else:
-            self._face_login()
+            msg.showinfo(
+                "Enrollment Required",
+                "No officer has been enrolled yet. Enrollment is "
+                "done in the NADRA application first: open the "
+                "NADRA app and record the officer photograph there, "
+                "then return here to log in.")
+            return
+        self._face_login()
 
     def _open_main_app(self):
         self.destroy()
@@ -333,46 +354,17 @@ class AdminLogin(tk.Tk):
         except Exception:
             pass
 
-    def _enroll(self):
-        live = _capture_face_photo(self)
-        if live is None:
-            return
-        fd, tmp = tempfile.mkstemp(suffix=".jpg")
-        try:
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(live)
-                ok, m = nadra_db.attach_officer_photo(tmp)
-            finally:
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-            if not ok:
-                msg.showerror(
-                    "Setup", f"The photograph could not be saved: {m}")
-                return
-        except Exception:
-            msg.showerror(
-                "Setup",
-                "The photograph could not be recorded. Please try again.")
-            return
-        msg.showinfo(
-            "Setup Complete",
-            "The officer's photograph has been recorded successfully. "
-            "Your face will now be verified once to confirm the "
-            "enrollment.")
-        self._setup_mode = False
-        self._face_login()
-
     def _face_login(self):
         try:
             officer_path = nadra_db.officer_photo_abspath()
             if officer_path is None:
                 msg.showinfo(
                     "No Officer Photograph",
-                    "No photograph has been recorded for the officer. "
-                    "Please record one first by using the setup button.")
+                    "The officer's photograph file is missing. "
+                    "Recovery is done in the NADRA application: open "
+                    "the NADRA app and use its 'Recover Officer "
+                    "Photo' option there, then return here to log "
+                    "in. This Admin app cannot restore it.")
                 return
             live = _capture_face_photo(self)
             if live is None:
@@ -385,6 +377,12 @@ class AdminLogin(tk.Tk):
                 "Face login could not be completed. Please try again.")
             return
         if ok:
+            try:
+                sl.log("Admin", "admin_login",
+                       "Administrator face login successful.",
+                       status="ok")
+            except Exception:
+                pass
             self._open_main_app()
         elif detail.startswith("too_dark"):
             self._log_failure("admin_face_login_too_dark", detail)
@@ -396,8 +394,8 @@ class AdminLogin(tk.Tk):
         elif detail.startswith("no_photo"):
             msg.showerror(
                 "No Photograph on Record",
-                "No photograph exists in the officer's record. Please "
-                "record one through the setup option.")
+                "No photograph exists in the officer's record. "
+                "Enrollment is managed in the NADRA application.")
         elif detail.startswith("no_match"):
             self._log_failure("admin_face_login_no_match", detail)
             msg.showerror(
@@ -745,10 +743,10 @@ class AdminApp(tk.Tk):
                     with voting_db.get_connection() as conn:
                         wallets_ready = conn.execute(
                             "SELECT COUNT(*) AS n FROM wallets "
-                            "WHERE status='funded'").fetchone()["n"]
+                            "WHERE status='registered'").fetchone()["n"]
                     unrevealed = sum(
                         1 for r in lp(election["id"])
-                        if r["status"] in ("committed", "failed"))
+                        if r["status"] in ("committed", "reveal_failed"))
             except Exception:
                 pass
         steps = guide_steps(election, cand, voters_total, wallets_ready,
@@ -1129,6 +1127,16 @@ class AdminApp(tk.Tk):
         constituency=self.c_const.get().strip()
         if not name or not party:
             self._flash(self.cand_msg,False,"Name and party are required."); return
+        if not symbol or not constituency:
+            self._flash(self.cand_msg,False,
+                        "Symbol (text) and constituency are required - "
+                        "a candidate without a constituency can never "
+                        "be matched to a voter."); return
+        if not self.c_photo.get().strip() or not self.c_symbol_img.get().strip():
+            self._flash(self.cand_msg,False,
+                        "A candidate photo AND a party symbol image are "
+                        "both required. Please choose both files before "
+                        "saving."); return
         if mode=="sepolia" and self._busy_blocked(self.cand_msg): return
 
         # --- Local DB insert first ---
@@ -1214,28 +1222,112 @@ class AdminApp(tk.Tk):
 
         self._clear_candidate()
         self._refresh_candidates()
+    def _candidate_election(self,cid):
+        """The election record owning candidate cid (or None)."""
+        with voting_db.get_connection() as conn:
+            row=conn.execute(
+                "SELECT election_id FROM candidates WHERE id=?",
+                (cid,)).fetchone()
+        return voting_db.get_election(row["election_id"]) if row else None
     def _update_candidate(self):
         sel=self.c_tree.selection()
         if not sel: self._flash(self.cand_msg,False,"Select a candidate first."); return
         cid=self.c_tree.item(sel[0])["values"][0]
-        ok,msg=voting_db.update_candidate(cid,self.c_name.get(),self.c_party.get(),self.c_symbol.get(),self.c_const.get())
-        if ok and self.c_photo.get().strip():
+        name=self.c_name.get(); party=self.c_party.get()
+        symbol=self.c_symbol.get(); const=self.c_const.get()
+        if not name.strip() or not party.strip():
+            self._flash(self.cand_msg,False,"Name and party are required."); return
+        if not symbol.strip() or not const.strip():
+            self._flash(self.cand_msg,False,
+                        "Symbol (text) and constituency are required - "
+                        "a candidate without a constituency can never "
+                        "be matched to a voter."); return
+        e=self._candidate_election(cid)
+        mode=config.normalize_mode(e["mode"] or "") if e else ""
+        # Store any newly chosen photo/symbol first (pending-only
+        # guard inside the setters) so the photo file name can go
+        # on-chain as photoRef, mirroring the add flow.
+        photo_name=""
+        if self.c_photo.get().strip():
             try:
-                self._cand_store_photo(cid)
+                photo_name=self._cand_store_photo(cid)
             except ValueError as exc:
                 self._flash(self.cand_msg,False,str(exc)); self._refresh_candidates(); return
-        if ok and self.c_symbol_img.get().strip():
+        if self.c_symbol_img.get().strip():
             try:
                 self._cand_store_symbol(cid)
             except ValueError as exc:
                 self._flash(self.cand_msg,False,str(exc)); self._refresh_candidates(); return
+        if not photo_name:
+            with voting_db.get_connection() as conn:
+                row=conn.execute("SELECT photo_path FROM candidates WHERE id=?",(cid,)).fetchone()
+            photo_name=row["photo_path"] if row else ""
+        if mode=="sepolia":
+            # Audit fix: edits sync on-chain during Setup - they are
+            # no longer local-only.
+            if self._svc is None:
+                self._flash(self.cand_msg,False,"Not connected. Click Connect first."); return
+            if self._busy_blocked(self.cand_msg): return
+            svc=self._svc
+            def work():
+                err=svc.connect_or_none()
+                if err: return ("conn",err)
+                ok2,msg2,tx2=es.edit_candidate_onchain(
+                    svc,e,cid,name,party,symbol,const,
+                    (e["ballot_type"] or "NA"),photo_ref=photo_name or "")
+                return ("chain",ok2,msg2,tx2)
+            def done(res,exc):
+                if exc is not None:
+                    self._flash(self.cand_msg,False,str(exc)); return
+                if res[0]=="conn":
+                    self._flash(self.cand_msg,False,f"Cannot reach contract: {res[1]}"); return
+                ok2,msg2=res[1],res[2]
+                if ok2:
+                    ok3,msg3=voting_db.update_candidate(cid,name,party,symbol,const)
+                    self._flash(self.cand_msg,ok3,msg3 if ok3 else msg2)
+                else:
+                    self._flash(self.cand_msg,False,msg2)
+                self._refresh_candidates()
+            self._run_chain(work,done,"Edit Candidate",self.cand_msg)
+            return
+        ok,msg=voting_db.update_candidate(cid,name,party,symbol,const)
         self._flash(self.cand_msg,ok,msg); self._refresh_candidates()
     def _delete_candidate(self):
         sel=self.c_tree.selection()
-        if sel and msg.askyesno("Confirm","Remove this candidate?"):
-            cid=self.c_tree.item(sel[0])["values"][0]
-            ok,msg=voting_db.delete_candidate(cid)
-            self._flash(self.cand_msg,ok,msg); self._clear_candidate(); self._refresh_candidates()
+        if not (sel and msg.askyesno("Confirm","Remove this candidate?")):
+            return
+        cid=self.c_tree.item(sel[0])["values"][0]
+        e=self._candidate_election(cid)
+        mode=config.normalize_mode(e["mode"] or "") if e else ""
+        if mode=="sepolia":
+            # Audit fix: removals sync on-chain during Setup - the
+            # local row is deleted only after the contract confirms.
+            if self._svc is None:
+                self._flash(self.cand_msg,False,"Not connected. Click Connect first."); return
+            if self._busy_blocked(self.cand_msg): return
+            svc=self._svc
+            def work():
+                err=svc.connect_or_none()
+                if err: return ("conn",err)
+                ok2,msg2,tx2=es.remove_candidate_onchain(svc,e,cid)
+                return ("chain",ok2,msg2,tx2)
+            def done(res,exc):
+                if exc is not None:
+                    self._flash(self.cand_msg,False,str(exc)); return
+                if res[0]=="conn":
+                    self._flash(self.cand_msg,False,f"Cannot reach contract: {res[1]}"); return
+                ok2,msg2=res[1],res[2]
+                if ok2:
+                    ok3,msg3=voting_db.delete_candidate(cid)
+                    self._flash(self.cand_msg,ok3,msg3)
+                    if ok3: self._clear_candidate()
+                else:
+                    self._flash(self.cand_msg,False,msg2)
+                self._refresh_candidates()
+            self._run_chain(work,done,"Remove Candidate",self.cand_msg)
+            return
+        ok,msg=voting_db.delete_candidate(cid)
+        self._flash(self.cand_msg,ok,msg); self._clear_candidate(); self._refresh_candidates()
     def _clear_candidate(self):
         for w in (self.c_name,self.c_party,self.c_symbol,self.c_const,self.c_photo,self.c_symbol_img): w.delete(0,"end")
         try: self.c_photo_preview.config(image="",text="No Photo")
@@ -1445,10 +1537,11 @@ class AdminApp(tk.Tk):
         # & Count, the reveal reverted with "not reveal phase" and the
         # vote stayed uncounted forever). Warn while there is still
         # time to reveal first.
-        if which=="final":
+        _force_final=False
+        if which in ("final","finalize"):
             from services import reveal_service as _rs
             _unrevealed=[r for r in _rs.list_pending(e["id"])
-                         if r["status"] in ("committed","failed")]
+                         if r["status"] in ("committed","reveal_failed")]
             if _unrevealed:
                 _proceed=msg.askyesno(
                     "Votes not revealed yet",
@@ -1460,6 +1553,10 @@ class AdminApp(tk.Tk):
                     "then Finalize.\n\n"
                     "Finalize anyway?")
                 if not _proceed: return
+                # The admin's explicit confirmation IS the override:
+                # it is passed to the service as force=True. Without
+                # this dialog's Yes, the service blocks Finalize.
+                _force_final=True
         svc=self._svc
         fid=e["id"]
         def work():
@@ -1473,7 +1570,7 @@ class AdminApp(tk.Tk):
                     return ("nocand",None)
             if which=="start": ok,m=es.start_election(fid)
             elif which=="stop": ok,m=es.stop_election(fid)
-            else: ok,m=es.finalize_sepolia(fid)
+            else: ok,m=es.finalize_sepolia(fid,force=_force_final)
             return ("done",ok,m)
         def done(res,exc):
             if exc is not None:
@@ -1623,7 +1720,7 @@ class AdminApp(tk.Tk):
                 sl.log("Blockchain","wallet_provision_failed",
                        f"Voter {vid}: {res_txt}",status="error")
             self._refresh_wallets()
-            done_txt=f"Wallets done: {okc} funded, {fail} failed."
+            done_txt=f"Wallets done: {okc} registered (ready), {fail} failed."
             if warn: done_txt+=f" {warn} funded but NOT registered on-chain - see Security & Log."
             self._flash(self.bc_msg,fail==0 and warn==0,done_txt)
         self._run_chain(work,done,"Provision Wallets",self.bc_msg)
@@ -1690,7 +1787,7 @@ class AdminApp(tk.Tk):
         f=self.t_log
         top=tk.Frame(f,bg=APP_BG); top.pack(fill="x",padx=10,pady=8)
         tk.Label(top,text="Source filter:").pack(side="left")
-        self.log_src=ttk.Combobox(top,values=["All","Website","Blockchain"],state="readonly",width=12)
+        self.log_src=ttk.Combobox(top,values=["All","Website","Blockchain","Admin","NADRA"],state="readonly",width=12)
         self.log_src.current(0); self.log_src.pack(side="left",padx=6)
         tk.Button(top,text="Refresh",command=self._refresh_log).pack(side="left",padx=4)
         self.log_tree=ttk.Treeview(f,columns=("time","source","event","status","message","tx"),show="headings",height=14)
@@ -1703,7 +1800,7 @@ class AdminApp(tk.Tk):
     def _refresh_log(self):
         self.log_tree.delete(*self.log_tree.get_children())
         src=self.log_src.get()
-        for r in sl.get_entries(200):
+        for r in sl.get_entries(100000):
             if src!="All" and r["source"]!=src: continue
             self.log_tree.insert("","end",values=(r["timestamp"],r["source"],r["event"],r["status"],
                                                   r["message"],(r["tx_hash"] or "")))

@@ -37,7 +37,19 @@ def reveal_all(election_id: int) -> dict:
     if err:
         return {"error": f"Cannot reach contract: {err}"}
 
-    pending = voting_db.get_pending_reveals(election_id, status="committed")
+    # Audit-3 fix 2: rows whose reveal failed are retried too - a
+    # failed reveal (RPC hiccup, receipt timeout) leaves the
+    # commitment on-chain and uncounted, and the Admin instruction
+    # "run Reveal & Count again" must actually pick it up. The
+    # hasVoted guard below keeps any retry from ever
+    # double-counting.
+    # Audit-4 fix 2: the retry set is "committed" + "reveal_failed"
+    # ONLY. A plain "failed" row is a vote submission whose commit
+    # never landed (or reverted): there is NO commitment on chain
+    # for it, so revealVote would revert forever - it is not an
+    # unrevealed vote and is never retried here.
+    pending = [r for r in voting_db.get_pending_reveals(election_id)
+               if r["status"] in ("committed", "reveal_failed")]
     summary = {"total": len(pending), "revealed": 0, "failed": 0,
                "skipped": 0, "rows": []}
     contract = svc.get_contract(election["contract_address"])
@@ -87,7 +99,12 @@ def reveal_all(election_id: int) -> dict:
                              f"Revealed ballot {row['ballot_type']} "
                              f"(row {row['id']}).", tx_hash=tx, status="ok")
         except Exception as exc:
-            voting_db.update_pending_reveal(row["id"], "failed")
+            # Audit-4 fix 2: a reveal failure gets its OWN status,
+            # "reveal_failed" - the commitment IS on chain and still
+            # unrevealed, unlike a plain "failed" row (a commit that
+            # never landed). Only this status is retried above and
+            # counted as unrevealed by the Finalize guard.
+            voting_db.update_pending_reveal(row["id"], "reveal_failed")
             summary["failed"] += 1
             security_log.log("Blockchain", "reveal_failed",
                              f"Reveal failed for row {row['id']}: {exc}",
@@ -97,15 +114,43 @@ def reveal_all(election_id: int) -> dict:
 
 
 def incomplete_status(election_id: int) -> str:
-    """Plain-language status of unrevealed/failed reveals."""
+    """Plain-language status of unrevealed/failed reveals.
+
+    Audit-4 fix 2 wording: only rows with a real on-chain
+    commitment (committed / reveal_failed / sent_unconfirmed) are
+    described as the unrevealed remainder. Plain "failed" rows -
+    vote submissions whose commit never landed - are reported in a
+    separate neutral sentence, because they are not votes waiting
+    to be revealed."""
     from database import voting_db
     pending = voting_db.get_pending_reveals(election_id)
     committed = [r for r in pending if r["status"] == "committed"]
+    reveal_failed = [r for r in pending
+                     if r["status"] == "reveal_failed"]
     failed = [r for r in pending if r["status"] == "failed"]
+    unconfirmed = [r for r in pending
+                   if r["status"] == "sent_unconfirmed"]
     if not pending:
         return "No commitments to reveal."
-    if not committed and not failed:
-        return "All commitments revealed and counted on-chain."
-    return (f"{len(committed)} unrevealed + {len(failed)} failed reveal(s) "
-            "remain. Run Reveal & Count again, or investigate failures "
-            "before finalizing.")
+    if not committed and not reveal_failed and not unconfirmed:
+        text = "All commitments revealed and counted on-chain."
+        if failed:
+            text += (f" ({len(failed)} vote submission(s) failed "
+                     "before reaching the blockchain; they were "
+                     "never votes and do not block Finalize.)")
+        return text
+    parts = []
+    if committed:
+        parts.append(f"{len(committed)} unrevealed")
+    if reveal_failed:
+        parts.append(f"{len(reveal_failed)} failed reveal(s)")
+    if unconfirmed:
+        parts.append(f"{len(unconfirmed)} commit(s) still "
+                     "unconfirmed on-chain")
+    text = (" + ".join(parts) + " remain. Run Reveal & Count again, "
+            "or investigate failures before finalizing.")
+    if failed:
+        text += (f" Separately, {len(failed)} vote submission(s) "
+                 "failed before reaching the blockchain; they are "
+                 "not unrevealed votes.")
+    return text
