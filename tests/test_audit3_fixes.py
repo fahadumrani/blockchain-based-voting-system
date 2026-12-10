@@ -126,7 +126,7 @@ def section_b_csrf_logging():
         return m.group(1) if m else ""
 
     client = webapp.app.test_client()
-    r = client.post("/login", data={"cnic": "54401-5555555-5",
+    r = client.post("/login", data={"cnic": "35202-0000023-5",
                                     "live_photo_data": ""})
     check("login POST without a CSRF token is redirected",
           r.status_code == 302)
@@ -135,13 +135,13 @@ def section_b_csrf_logging():
           len(rows) == 1)
     row = rows[0]
     check("the log row carries the keyed CNIC hash",
-          row["cnic_hash"] == nadra_db.hash_cnic("54401-5555555-5"))
+          row["cnic_hash"] == nadra_db.hash_cnic("35202-0000023-5"))
     blob = "|".join(str(row[k] or "") for k in row.keys())
     check("the raw CNIC appears NOWHERE in the log row",
-          "54401-5555555-5" not in blob
-          and "5440155555555" not in blob)
+          "35202-0000023-5" not in blob
+          and "3520200000235" not in blob)
     r = client.post("/login", data={"csrf_token": "0" * 32,
-                                    "cnic": "54401-5555555-5",
+                                    "cnic": "35202-0000023-5",
                                     "live_photo_data": ""})
     check("a wrong-token POST is also rejected and logged",
           r.status_code == 302
@@ -159,7 +159,7 @@ def section_c_pa_heading():
         m = _re.search(r'name="csrf_token" value="([0-9a-f]+)"', html)
         return m.group(1) if m else ""
 
-    citizen = nadra_db.get_citizen("54401-5555555-5")  # NA-254/PB-13
+    citizen = nadra_db.get_citizen("35202-0000023-5")  # NA-254/PB-13
     ok, _m = nadra_db.attach_photo(citizen["id"],
                                    _dummy_image("fahad_src.jpg"))
     assert ok
@@ -179,7 +179,7 @@ def section_c_pa_heading():
     client = webapp.app.test_client()
     try:
         r = client.post("/login", data={
-            "csrf_token": _csrf(client), "cnic": "54401-5555555-5",
+            "csrf_token": _csrf(client), "cnic": "35202-0000023-5",
             "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
         check("face login succeeds for the heading checks",
               r.status_code == 302)
@@ -243,12 +243,13 @@ def section_d_onchain():
         return voting_db.get_voter_by_cnic_hash(
             nadra_db.hash_cnic(cnic))
 
-    fahad = voter_of("54401-5555555-5")
-    sakina = voter_of("54401-6234567-2")
-    for cnic in ("54401-5555555-5", "54401-6123456-1",
-                 "54401-6234567-2", "54401-6345678-3",
-                 "54401-6456789-4"):
-        v = voter_of(cnic)
+    fahad = voter_of("35202-0000023-5")
+    sakina = voter_of("35202-0000025-2")
+    # Provision EVERY synced voter: all seed citizens hold
+    # NA-254 + PB-13 (owner's order, 2026-11-08), so all are
+    # eligible for both ballots and the Start pre-check (which
+    # covers both ballots) needs every one registered.
+    for v in voting_db.get_all_voters():
         ok_p, res_p = wallet_service.provision_wallet(
             svc, na_e, v["id"])
         assert ok_p, res_p
@@ -375,11 +376,11 @@ def section_d_onchain():
     with nadra_db.get_connection() as conn:
         conn.execute("UPDATE citizens SET constituency='NA-255',"
                      " provincial_constituency='PB-14'"
-                     " WHERE cnic='54401-5555555-5'")
+                     " WHERE cnic='35202-0000023-5'")
         conn.commit()
     vs.sync_voters_from_nadra()
     check("the local voter row carries the corrected halqas",
-          voter_of("54401-5555555-5")["constituency"] == "NA-255")
+          voter_of("35202-0000023-5")["constituency"] == "NA-255")
     ok, _m = es.create_election("Audit3 Election 2", "NA",
                                 "sepolia", 2, address)
     assert ok, _m
@@ -472,11 +473,11 @@ def section_e_officer_recovery_db():
     os.makedirs(config.NADRA_PHOTOS_DIR, exist_ok=True)
     nadra_db.set_officer("Fahad Umrani", "officer.jpg")
     check("the officer CNIC resolves from the citizens register",
-          nadra_db.officer_cnic() == "54401-5555555-5")
+          nadra_db.officer_cnic() == "35202-0000023-5")
     with open(photo, "wb") as fh:
         fh.write(b"\xff\xd8\xff\xd9")
     ok, _m = nadra_db.recover_officer_photo(
-        "54401-5555555-5", _dummy_image("recovery_src.jpg"))
+        "35202-0000023-5", _dummy_image("recovery_src.jpg"))
     check("recovery is refused while the photograph is present",
           not ok and nadra_db.officer_photo_abspath() is not None)
     os.remove(photo)
@@ -484,14 +485,14 @@ def section_e_officer_recovery_db():
           nadra_db.get_officer() is not None
           and nadra_db.officer_photo_abspath() is None)
     ok, _m = nadra_db.recover_officer_photo(
-        "54401-1111111-1", _dummy_image("recovery_src2.jpg"))
+        "35202-0000011-1", _dummy_image("recovery_src2.jpg"))
     check("recovery with a WRONG CNIC is refused", not ok)
     check("the refused attempt is written to the Security & Log",
           len(_log_rows("officer_photo_recovery_failed")) >= 1)
     check("the photograph is still missing after the refusal",
           nadra_db.officer_photo_abspath() is None)
     ok, _m = nadra_db.recover_officer_photo(
-        "5440155555555", _dummy_image("recovery_src3.jpg"))
+        "3520200000235", _dummy_image("recovery_src3.jpg"))
     check("recovery with the officer's own CNIC (unhyphenated) "
           "succeeds", ok)
     check("the photograph is restored for login",
@@ -507,7 +508,7 @@ def section_e_officer_recovery_db():
         conn.execute("DELETE FROM nadra_officer")
         conn.commit()
     ok, _m = nadra_db.recover_officer_photo(
-        "54401-5555555-5", _dummy_image("recovery_src4.jpg"))
+        "35202-0000023-5", _dummy_image("recovery_src4.jpg"))
     check("recovery with NO officer record is refused and creates "
           "nothing", not ok and nadra_db.get_officer() is None)
 
@@ -592,14 +593,14 @@ def section_f_officer_recovery_gui():
     nd._capture_face_photo = lambda parent: b"live-bytes"
     try:
         login = nd.NadraLogin()
-        login._recovery_cnic.insert(0, "54401-1111111-1")  # wrong
+        login._recovery_cnic.insert(0, "35202-0000011-1")  # wrong
         with _MsgBox(nd.messagebox) as box:
             login._recover_officer_photo()
         check("GUI recovery with a wrong CNIC is refused",
               "Recovery Refused" in box.texts()
               and nadra_db.officer_photo_abspath() is None)
         login._recovery_cnic.delete(0, "end")
-        login._recovery_cnic.insert(0, "54401-5555555-5")
+        login._recovery_cnic.insert(0, "35202-0000023-5")
         face_service.verify_against_nadra_photo = (
             lambda path, data: (True, "match:distance=0.1000"))
         # Audit-4 fix 3: a successful LEGACY (no-code) recovery

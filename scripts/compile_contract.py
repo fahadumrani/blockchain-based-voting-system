@@ -1,7 +1,7 @@
 """Reproducible contract compilation using solc (via py-solc-x).
 
-Writes contracts/artifacts/VotingContract.json containing:
-    { "contractName", "abi", "bytecode", "sources", "compiler_version" }
+Writes scripts/artifacts/VotingContract.json containing:
+    { "contractName", "abi", "bytecode", "compiler_version", "source_hash" }
 
 Usage:
     python scripts/compile_contract.py

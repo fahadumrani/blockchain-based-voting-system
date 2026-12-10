@@ -126,17 +126,20 @@ def main():
     check("4 candidates on-chain in ONE election",
           es.get_onchain_candidate_count(svc, na_e) == 4)
 
-    # --- sync + provision the five NA-254/PB-13 voters ---
+    # --- sync + provision the NA-254/PB-13 voters ---
     created, _skip, _exist = vs.sync_voters_from_nadra()
     check("voters synced from NADRA", created >= 5)
 
     def voter_of(cnic):
         return voting_db.get_voter_by_cnic_hash(nadra_db.hash_cnic(cnic))
 
-    fahad = voter_of("54401-5555555-5")     # NA-254 + PB-13
-    sakina = voter_of("54401-6234567-2")    # NA-254 + PB-13
-    for v in (fahad, sakina, voter_of("54401-6123456-1"),
-              voter_of("54401-6345678-3"), voter_of("54401-6456789-4")):
+    fahad = voter_of("35202-0000023-5")     # NA-254 + PB-13
+    sakina = voter_of("35202-0000025-2")    # NA-254 + PB-13
+    # Every synced voter holds NA-254 + PB-13 (seed, owner's order
+    # 2026-11-08), so EVERY one is eligible for both ballots and
+    # must be registered before the dual-ballot Start pre-check
+    # can pass.
+    for v in voting_db.get_all_voters():
         ok_p, res_p = wallet_service.provision_wallet(svc, na_e, v["id"])
         assert ok_p, res_p
     w = voting_db.get_wallet(fahad["id"])
@@ -212,7 +215,7 @@ def main():
     # transaction is sent. Even if the LOCAL status is stale (set
     # back to 'active' here, simulating drift), the CONTRACT phase
     # is what counts and nothing is sent. ---
-    ismail = voter_of("54401-6345678-3")
+    ismail = voter_of("35202-0000027-3")
     ok, msg, _x = vs.cast_vote(ismail["id"], "NA-254", na_e["id"], na_c)
     check("cast during Reveal is refused (local status check)",
           not ok and "not open for voting" in msg)

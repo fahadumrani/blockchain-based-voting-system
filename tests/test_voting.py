@@ -57,15 +57,15 @@ def main():
 
     today = date.today()
     dob_18 = (today - timedelta(days=18 * 365 + 5)).isoformat()
-    ok, _ = nadra_db.add_citizen("54401-6123456-1", "Ghulam Mustafa",
-                                 "1988-02-14", "0316-2541111", "NA-254",
+    ok, _ = nadra_db.add_citizen("35202-0000024-1", "Ghulam Mustafa",
+                                 "1988-02-14", "0300-0000029", "NA-254",
                                  "PB-13")
     assert ok
-    ok, _ = nadra_db.add_citizen("54401-6234567-2", "Sakina Bibi",
-                                 dob_18, "0317-2542222", "NA-262")
+    ok, _ = nadra_db.add_citizen("35202-0000025-2", "Sakina Bibi",
+                                 dob_18, "0300-0000031", "NA-262")
     assert ok
-    ok, _ = nadra_db.add_citizen("54401-6999999-9", "Young Citizen",
-                                 "2015-01-01", "0316-9999999", "NA-254")
+    ok, _ = nadra_db.add_citizen("35202-0000029-9", "Young Citizen",
+                                 "2015-01-01", "0300-0000030", "NA-254")
     assert ok
 
     # --- accounts come from the NADRA sync only ---
@@ -73,7 +73,7 @@ def main():
     check("sync creates accounts for adult citizens only",
           created == 2 and skipped == 1)
     voter = voting_db.get_voter_by_cnic_hash(
-        nadra_db.hash_cnic("54401-6123456-1"))
+        nadra_db.hash_cnic("35202-0000024-1"))
     check("the synced voter carries both halqas",
           voter["constituency"] == "NA-254"
           and voter["provincial_constituency"] == "PB-13")
@@ -87,19 +87,19 @@ def main():
           and not hasattr(voting_db, "verify_password"))
 
     # --- re-sync refreshes BOTH halqas (M7) ---
-    row = nadra_db.get_citizen("54401-6123456-1")
-    nadra_db.update_citizen(row["id"], "54401-6123456-1",
+    row = nadra_db.get_citizen("35202-0000024-1")
+    nadra_db.update_citizen(row["id"], "35202-0000024-1",
                             "Ghulam Mustafa", "1988-02-14",
-                            "0316-2541111", "NA-255", "PB-14")
+                            "0300-0000029", "NA-255", "PB-14")
     vs.sync_voters_from_nadra()
     voter = voting_db.get_voter_by_cnic_hash(
-        nadra_db.hash_cnic("54401-6123456-1"))
+        nadra_db.hash_cnic("35202-0000024-1"))
     check("re-sync refreshes the NA halqa AND the provincial halqa",
           voter["constituency"] == "NA-255"
           and voter["provincial_constituency"] == "PB-14")
-    nadra_db.update_citizen(row["id"], "54401-6123456-1",
+    nadra_db.update_citizen(row["id"], "35202-0000024-1",
                             "Ghulam Mustafa", "1988-02-14",
-                            "0316-2541111", "NA-254", "PB-13")
+                            "0300-0000029", "NA-254", "PB-13")
     vs.sync_voters_from_nadra()
 
     # --- halqa per ballot ---
@@ -111,7 +111,7 @@ def main():
           vs.halqa_for_ballot("NA-262", "", "PA") == "NO-HALQA")
 
     # --- face login outcomes (engine stubbed) ---
-    citizen = nadra_db.get_citizen("54401-6123456-1")
+    citizen = nadra_db.get_citizen("35202-0000024-1")
     src = os.path.join(_tmp, "photo.jpg")
     with open(src, "wb") as fh:
         fh.write(b"\xff\xd8\xff\xd9")
@@ -122,33 +122,33 @@ def main():
     try:
         face_service.verify_against_nadra_photo = (
             lambda p, d: (True, "match:distance=0.1000"))
-        v, err = vs.login_with_face("54401-6123456-1", b"live-bytes")
+        v, err = vs.login_with_face("35202-0000024-1", b"live-bytes")
         check("a matching face logs the voter in",
               v is not None and err is None)
 
         face_service.verify_against_nadra_photo = (
             lambda p, d: (False, "no_match:distance=0.9000"))
-        v, err = vs.login_with_face("5440161234561", b"live-bytes")
+        v, err = vs.login_with_face("3520200000241", b"live-bytes")
         check("a stranger's face is denied (hyphen-less CNIC works)",
               v is None and "did not match" in err)
 
-        v, err = vs.login_with_face("54401-0000000-0", b"live-bytes")
+        v, err = vs.login_with_face("35202-0000010-0", b"live-bytes")
         check("an unknown CNIC gets the NADRA-office message",
               v is None and "not found in the NADRA record" in err)
         v, err = vs.login_with_face("123", b"live-bytes")
         check("a malformed CNIC is refused by format",
               v is None and "Invalid CNIC format" in err)
-        v, err = vs.login_with_face("54401-6999999-9", b"live-bytes")
+        v, err = vs.login_with_face("35202-0000029-9", b"live-bytes")
         check("an under-18 citizen is blocked as ineligible",
               v is None and "Ineligible" in err)
-        v, err = vs.login_with_face("54401-6123456-1", None)
+        v, err = vs.login_with_face("35202-0000024-1", None)
         check("login without a live photo is refused",
               v is None and "live photograph is required" in err)
     finally:
         face_service.verify_against_nadra_photo = orig_verify
 
     # --- H4: every login event carries the keyed CNIC hash ---
-    h = nadra_db.hash_cnic("54401-6123456-1")
+    h = nadra_db.hash_cnic("35202-0000024-1")
     rows = voting_db.get_security_log(500)
     by_event = {}
     for r in rows:
@@ -161,11 +161,11 @@ def main():
           by_event["face_login_no_live_photo"]["cnic_hash"] == h)
     check("underage log row carries the CNIC hash",
           by_event["underage"]["cnic_hash"]
-          == nadra_db.hash_cnic("54401-6999999-9"))
+          == nadra_db.hash_cnic("35202-0000029-9"))
     invalid_hashes = {r["cnic_hash"] for r in rows
                       if r["event"] == "invalid_cnic"}
     check("invalid-CNIC log rows carry the hash of the typed CNIC",
-          nadra_db.hash_cnic("54401-0000000-0") in invalid_hashes
+          nadra_db.hash_cnic("35202-0000010-0") in invalid_hashes
           and nadra_db.hash_cnic("123") in invalid_hashes)
 
     # --- H5: the log cannot be edited or deleted ---
@@ -184,20 +184,20 @@ def main():
           blocked == 2)
 
     # --- lockout: 5 failed matches lock the CNIC ---
-    sakina = nadra_db.get_citizen("54401-6234567-2")
+    sakina = nadra_db.get_citizen("35202-0000025-2")
     nadra_db.attach_photo(sakina["id"], src)
     try:
         face_service.verify_against_nadra_photo = (
             lambda p, d: (False, "no_match:distance=0.9000"))
         for _i in range(5):
-            vs.login_with_face("54401-6234567-2", b"live-bytes")
-        v, err = vs.login_with_face("54401-6234567-2", b"live-bytes")
+            vs.login_with_face("35202-0000025-2", b"live-bytes")
+        v, err = vs.login_with_face("35202-0000025-2", b"live-bytes")
         check("after 5 failed matches the CNIC is locked",
               v is None and "locked" in err)
     finally:
         face_service.verify_against_nadra_photo = orig_verify
         voting_db.clear_login_failures(
-            nadra_db.hash_cnic("54401-6234567-2"))
+            nadra_db.hash_cnic("35202-0000025-2"))
 
     # --- local mode is refused everywhere (M1) ---
     ok, _m = voting_db.create_election("Legacy", "NA", mode="local")

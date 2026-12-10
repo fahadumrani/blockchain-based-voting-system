@@ -31,6 +31,10 @@ def _normalize_cnic(cnic: str) -> str:
 
 def _age_from_dob(dob: str) -> int:
     year, month, day = (int(p) for p in dob.split("-"))
+    # Audit-5 fix 45: construct the date so impossible values
+    # (2000-13-01, 31 February) RAISE instead of silently yielding
+    # an age from a tuple comparison.
+    date(year, month, day)
     today = date.today()
     age = today.year - year
     if (today.month, today.day) < (month, day):
@@ -50,12 +54,47 @@ def _age_from_dob(dob: str) -> int:
 # 2026-11-02 audit fix pass).
 
 
+def _voter_halqa_locked(voter_id) -> bool:
+    """True when the voter's halqas must NOT be changed by a sync
+    (audit-5 fix 9a): the voter is already registered on-chain AND
+    no Setup window is open any more (or a vote is already in
+    flight) - changing the halqa then would rewrite the electorate
+    of an election whose Setup has passed, with no way to repair
+    the on-chain registration.
+
+    The correction MAY flow into the local row whenever no
+    election is mid-vote: the Provision drift check re-registers
+    the corrected halqas on-chain inside the NEXT Setup window
+    (audit-3 fix 3 - its D5 scenario corrects the record after
+    Finalize, before the next election exists), so local and
+    chain stay consistent. It is locked only while a vote is in
+    flight (a non-final reveal row) or an election is in its
+    Voting / Reveal phase - exactly when Setup has passed and
+    the on-chain registration can no longer be repaired."""
+    rows = voting_db.get_pending_reveals()
+    if any(r["voter_id"] == voter_id and r["status"] in (
+            "sending", "sent_unconfirmed", "committed",
+            "reveal_failed") for r in rows):
+        return True
+    wallet = voting_db.get_wallet(voter_id)
+    if wallet is None or wallet["status"] != "registered":
+        return False
+    elections = voting_db.get_elections("sepolia")
+    return any(e["status"] in ("active", "reveal")
+               for e in elections)
+
+
 def _refresh_voter_in_place(existing_voter, citizen, cnic_hash,
                             prov) -> bool:
     """Refresh an existing voter row from its NADRA citizen record:
     the keyed CNIC hash (it changes when the install's hash key
     changes - audit-4 fix 6), the NADRA link, and BOTH halqas
     (audit fix M7). Returns True when anything actually changed.
+
+    Audit-5 fix 9a: a voter who is already registered on-chain (or
+    has a vote in flight) keeps their existing halqas - the sync
+    still refreshes the hash/link and clears the retired flag, but
+    the halqa change is skipped and a warning is logged.
 
     If another row already holds the new hash - a duplicate an
     older sync created after a key rotation - the duplicate is
@@ -66,21 +105,37 @@ def _refresh_voter_in_place(existing_voter, citizen, cnic_hash,
     from services import security_log
     cur_link = existing_voter["nadra_id"] \
         if "nadra_id" in existing_voter.keys() else None
+    retired = ("retired" in existing_voter.keys()
+               and bool(existing_voter["retired"]))
+    halqa_locked = _voter_halqa_locked(existing_voter["id"])
+    keep_const = existing_voter["constituency"]
+    keep_prov = _provincial_of(existing_voter)
+    halqa_differs = (keep_const != citizen["constituency"]
+                     or keep_prov != prov)
+    if halqa_locked and halqa_differs:
+        security_log.log(
+            "Blockchain", "voter_sync_halqa_kept",
+            "NADRA sync kept a voter's existing halqas: the voter "
+            "is registered on-chain (or has a vote in flight), so "
+            "the NADRA halqa correction was NOT applied.",
+            status="warn")
+    new_const = keep_const if halqa_locked else citizen["constituency"]
+    new_prov = keep_prov if halqa_locked else prov
     if (existing_voter["cnic_hash"] == cnic_hash
             and cur_link == citizen["id"]
-            and existing_voter["constituency"]
-            == citizen["constituency"]
-            and _provincial_of(existing_voter) == prov):
+            and keep_const == new_const
+            and keep_prov == new_prov
+            and not retired):
         return False
 
     def _apply():
         with voting_db.get_connection() as conn:
             conn.execute(
                 "UPDATE voters SET cnic_hash=?, nadra_id=?,"
-                " constituency=?, provincial_constituency=?"
-                " WHERE id=?",
-                (cnic_hash, citizen["id"], citizen["constituency"],
-                 prov, existing_voter["id"]))
+                " constituency=?, provincial_constituency=?,"
+                " retired=0 WHERE id=?",
+                (cnic_hash, citizen["id"], new_const,
+                 new_prov, existing_voter["id"]))
             conn.commit()
 
     try:
@@ -184,7 +239,7 @@ def sync_voters_from_nadra() -> tuple:
     return created, skipped, existing
 
 
-def login_with_face(cnic: str, live_image_bytes):
+def login_with_face(cnic: str, live_image_bytes, client_ip: str = ""):
     """CNIC + face login for the website (the ONLY website login).
 
     Steps, in order; EVERY attempt - success and failure alike -
@@ -210,7 +265,7 @@ def login_with_face(cnic: str, live_image_bytes):
                          "Face login attempted with an invalid "
                          "CNIC format.", cnic_hash=cnic_hash)
         return None, ("Invalid CNIC format. Please use the format "
-                      "00000-0000000-0.")
+                      "35202-0000001-0.")
 
     citizen = nadra_db.get_citizen(cnic)
     if citizen is None:
@@ -254,17 +309,32 @@ def login_with_face(cnic: str, live_image_bytes):
                          cnic_hash=cnic_hash)
         return None, ("Your voter record has not been prepared yet. "
                       "Please contact the election office.")
+    if "retired" in voter.keys() and voter["retired"]:
+        # Audit-5 fix 5: the NADRA record was removed, so the voter
+        # account is retired - preserved for history, but login is
+        # refused.
+        security_log.log("Website", "failed_login",
+                         "Face login refused: the voter account is "
+                         "retired (the NADRA record was removed).",
+                         cnic_hash=cnic_hash)
+        return None, ("Your voter record is no longer active. "
+                      "Please contact the election office.")
 
-    locked_secs = voting_db.login_lock_seconds(cnic_hash)
+    # Audit-5 fix 3/4: the lockout is scoped to (CNIC, client IP) -
+    # failures from one address cannot lock the real voter out from
+    # theirs. Every attempt is still logged per CNIC above/below.
+    locked_secs = voting_db.login_lock_seconds(cnic_hash,
+                                               scope=client_ip)
     if locked_secs > 0:
         security_log.log("Website", "face_login_locked",
                          "Face login refused: this CNIC is locked "
                          "after repeated failed matches.",
                          cnic_hash=cnic_hash)
         mins = max(1, (locked_secs + 59) // 60)
-        return None, ("Too many unsuccessful attempts. This CNIC is "
-                      f"locked for {mins} minutes. Please try "
-                      "again later.")
+        return None, ("Too many unsuccessful attempts from this "
+                      "connection. Login for this CNIC is locked "
+                      f"from this connection for {mins} minutes. "
+                      "Please try again later.")
 
     if not live_image_bytes:
         security_log.log("Website", "face_login_no_live_photo",
@@ -277,7 +347,7 @@ def login_with_face(cnic: str, live_image_bytes):
     ok, detail = face_service.verify_against_nadra_photo(
         photo_path, live_image_bytes)
     if ok:
-        voting_db.clear_login_failures(cnic_hash)
+        voting_db.clear_login_failures(cnic_hash, scope=client_ip)
         security_log.log("Website", "voter_login",
                          "Voter login successful: the live face "
                          "matched the NADRA record photo (CNIC hash "
@@ -320,10 +390,12 @@ def login_with_face(cnic: str, live_image_bytes):
                       "photograph. Please face the camera directly "
                       "in good light and try again.")
     if detail.startswith("no_match"):
-        if voting_db.record_login_failure(cnic_hash):
+        if voting_db.record_login_failure(cnic_hash,
+                                          scope=client_ip):
             security_log.log("Website", "login_lockout",
-                             "CNIC locked for 10 minutes after "
-                             "repeated failed face matches.",
+                             "This CNIC was locked for 10 minutes "
+                             "for this connection after repeated "
+                             "failed face matches.",
                              status="warn", cnic_hash=cnic_hash)
         security_log.log("Website", "face_login_no_match",
                          "Face login denied: the live face did not "
@@ -369,13 +441,18 @@ def halqa_for_ballot(constituency: str, provincial: str,
     "NO-HALQA", which matches no candidate - never an empty
     string (an empty filter would list every candidate).
     """
-    constituency = (constituency or "").strip()
-    provincial = (provincial or "").strip()
+    # Audit-5 fix 16: the shared config rules decide validity, so
+    # this lookup can never disagree with NADRA validation or the
+    # wallet eligibility check (PP- added; PS-/PK- legacy prefixes
+    # behave identically everywhere).
+    constituency = (constituency or "").strip().upper()
+    provincial = (provincial or "").strip().upper()
     if ballot_type == "NA":
-        return constituency if constituency.startswith("NA") else "NO-HALQA"
-    if provincial:
+        return (constituency if config.normalize_national_constituency(
+            constituency) else "NO-HALQA")
+    if provincial and config.is_provincial_constituency(provincial):
         return provincial
-    if constituency.startswith(("PA", "PB", "PS", "PK")):
+    if config.is_provincial_constituency(constituency):
         return constituency
     return "NO-HALQA"
 
@@ -581,7 +658,9 @@ def _cast_vote_sepolia_locked(svc, election, voter_id,
 
     ballot = _ballot_int(ballot_type)
     nonce = secrets.token_bytes(32)
-    from web3_service import BroadcastUncertainError, compute_commitment
+    from web3_service import (BroadcastUncertainError,
+                              DefiniteRejectionError,
+                              compute_commitment)
     commitment = compute_commitment(election["onchain_id"], ballot,
                                     candidate["id"], nonce,
                                     wallet["address"])
@@ -625,6 +704,16 @@ def _cast_vote_sepolia_locked(svc, election, voter_id,
             "any new attempt is made.",
             tx_hash=bue.tx_hash, status="warn")
         return False, STILL_CONFIRMING_MESSAGE, None
+    except DefiniteRejectionError as exc:
+        # Audit-5 fix 1: the node DEFINITIVELY rejected the commit
+        # (insufficient funds, nonce, rate limit, revert) - it was
+        # never broadcast, so there is no phantom hash to reconcile:
+        # the row is simply "failed" with the plain-language reason,
+        # and the voter may retry.
+        voting_db.update_pending_commit(row_id, "", "failed")
+        security_log.log("Blockchain", "commit_failed",
+                         _plain_commit_error(exc), status="error")
+        return False, _plain_commit_error(exc), None
     except Exception as exc:
         # No transaction hash exists: the send itself failed before
         # broadcast, so the plain "failed" state - and a later
@@ -678,6 +767,13 @@ def _plain_commit_error(exc) -> str:
     if "insufficient funds" in low:
         return ("The voter wallet lacks Sepolia test ETH. Ask the Admin "
                 "to refill it.")
+    if "rate limit" in low or "too many requests" in low \
+            or "429" in low:
+        return ("The blockchain node is busy (rate limit reached). "
+                "Please try again in a few minutes.")
+    if "nonce" in low:
+        return ("A wallet transaction conflict occurred (nonce). "
+                "Please try again.")
     return "The commitment could not be sent. Please try again later."
 
 

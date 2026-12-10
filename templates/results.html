@@ -23,6 +23,8 @@
       {% else %}
         <p>No candidates were registered in this election.</p>
       {% endif %}
+    {% elif item.error %}
+      <div class="alert alert-error">The results of this election were published, but they could not be loaded from the blockchain: {{ item.error }}</div>
     {% else %}
       <div class="alert alert-info">The results of this election have not been announced yet.</div>
     {% endif %}

@@ -2,20 +2,28 @@
 {% block title %}Vote Receipt - E-Voting System{% endblock %}
 {% block content %}
 <div class="form-card receipt">
-  {% if sepolia_tx %}
-  <h2>{% if sepolia_pending %}Vote Committed on Sepolia{% else %}Vote Revealed and Counted on Sepolia{% endif %}</h2>
+  {% if vote_status %}
+  <h2>{{ status_heading }}</h2>
   <p class="muted">This receipt corresponds to a transaction on the Ethereum Sepolia test network.</p>
   <table class="table kv">
     <tr><th>Receipt</th><td><strong>{{ vote.receipt }}</strong></td></tr>
     <tr><th>Election</th><td>{{ vote.title }} ({{ vote.ballot_type }})</td></tr>
     <tr><th>Selection</th><td>{{ vote.candidate }}</td></tr>
     <tr><th>Cast At</th><td>{{ vote.created_at }} UTC</td></tr>
+    {% if sepolia_tx %}
     <tr><th>Transaction Hash</th><td class="mono">{{ sepolia_tx }}</td></tr>
     <tr><th>Etherscan Link</th>
       <td><a href="{{ etherscan }}" target="_blank" rel="noopener">View on Sepolia Etherscan</a></td></tr>
+    {% endif %}
   </table>
-  {% if sepolia_pending %}
+  {% if vote_status == "committed" %}
   <div class="alert alert-info">Your vote is committed on-chain. It will be <strong>revealed and counted</strong> when the Election Commission starts the Reveal &amp; Count phase.</div>
+  {% elif vote_status == "sending" or vote_status == "sent_unconfirmed" %}
+  <div class="alert alert-info">Your vote transaction has been submitted and is <strong>still confirming</strong> on the blockchain. It is not counted yet. Please check this receipt again in a few minutes.</div>
+  {% elif vote_status == "reveal_failed" %}
+  <div class="alert alert-error">Your vote is committed on-chain, but its reveal did not complete. The Election Commission will run Reveal &amp; Count again; this receipt will then show the vote as revealed and counted.</div>
+  {% elif vote_status == "failed" %}
+  <div class="alert alert-error">This vote submission <strong>failed</strong> and was not counted. Please contact the election office.</div>
   {% endif %}
   <div class="alert alert-info">Privacy note: the commitment conceals the selection until the reveal phase. After the reveal, the selection is publicly visible on-chain.</div>
   {% else %}

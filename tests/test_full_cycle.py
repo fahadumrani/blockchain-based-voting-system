@@ -108,7 +108,7 @@ def run_tests():
         app.c_name.delete(0, "end"); app.c_name.insert(0, nm)
         app.c_party.delete(0, "end"); app.c_party.insert(0, pt)
         app.c_symbol.delete(0, "end"); app.c_symbol.insert(0, sy)
-        app.c_const.delete(0, "end"); app.c_const.insert(0, "NA-262")
+        app.c_const.delete(0, "end"); app.c_const.insert(0, "NA-254")
         app.c_photo.delete(0, "end"); app.c_photo.insert(0, _img)
         app.c_symbol_img.delete(0, "end"); app.c_symbol_img.insert(0, _img)
         app._add_candidate()
@@ -129,7 +129,7 @@ def run_tests():
     # deterministic match - the real DeepFace engine is verified
     # separately (it is not installed in this environment).
     from services import face_service
-    _citizen = nadra_db.get_citizen("54401-1111111-1")
+    _citizen = nadra_db.get_citizen("35202-0000011-1")
     _photo_src = os.path.join(_tmp, "nadra_photo_src.jpg")
     with open(_photo_src, "wb") as fh:
         fh.write(b"\xff\xd8\xff\xd9")  # content irrelevant: stubbed
@@ -142,7 +142,7 @@ def run_tests():
     try:
         r = client.post(
             "/login", data={"csrf_token": _csrf(client), 
-                "cnic": "54401-1111111-1",
+                "cnic": "35202-0000011-1",
                 "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     finally:
         face_service.verify_against_nadra_photo = _orig_verify
@@ -153,7 +153,7 @@ def run_tests():
     app._provision_wallets()
     wait_chain(app)
     voter = voting_db.get_voter_by_cnic_hash(
-        nadra_db.hash_cnic("54401-1111111-1"))
+        nadra_db.hash_cnic("35202-0000011-1"))
     w = voting_db.get_wallet(voter["id"])
     contract = svc.get_contract(address)
     check("provision funds + registers the voter wallet (GUI)",

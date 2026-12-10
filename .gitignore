@@ -1,18 +1,24 @@
-# Secrets - never commit
+# Secrets — never commit
 .env
-data/voter_keys.enc
 data/.secret_key
 data/.hash_key
+data/voter_keys.enc
+
+# Local runtime data (databases, citizen/candidate photos, uploads, face data)
+data/*.db
+data/*.db-*
+data/admin_config.json
+data/nadra_photos/*
+data/candidate_photos/*
+uploads/
+*.enc
 
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
+venv/
+.venv/
 
-# Deployment artifacts (regenerable)
-scripts/artifacts/deployment.json
-
-# Compiled contract artifact can be regenerated via scripts/compile_contract.py
+# Deployment artifacts (regenerable via scripts/compile_contract.py)
 scripts/artifacts/*.json
-
-# Local databases (contain demo data; keep out of source control)
-data/*.db

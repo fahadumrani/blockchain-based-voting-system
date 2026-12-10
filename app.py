@@ -3,9 +3,60 @@
 Voters never connect to the databases directly; every database access
 goes through the service layer. NADRA access is read-only.
 """
+# --- Automatic library installation -------------------------------------
+# If a required library is missing, it is installed with pip and the
+# application restarts itself once, so this file can be run directly
+# on a fresh computer. Python itself must be installed beforehand.
+def _ensure_libraries(required):
+    import importlib.util
+    import os
+    import subprocess
+    import sys
+
+    missing = [pkg for module, pkg in required
+               if importlib.util.find_spec(module) is None]
+    if not missing:
+        return
+    if os.environ.get("_VOTING_LIBS_OK") == "1":
+        print("The following required libraries are still missing: "
+              + ", ".join(missing))
+        print("Please install them manually:")
+        print("    python -m pip install " + " ".join(missing))
+        raise SystemExit(1)
+    print("Installing the required libraries: " + ", ".join(missing))
+    print("This one-time download may take several minutes...")
+    try:
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", *missing])
+    except Exception:
+        print("The automatic installation failed. Please check the")
+        print("internet connection and install manually:")
+        print("    python -m pip install " + " ".join(missing))
+        raise SystemExit(1)
+    os.environ["_VOTING_LIBS_OK"] = "1"
+    # Audit-5 fix 22: restart via a subprocess instead of os.execv -
+    # on Windows execv misbehaves when the interpreter path contains
+    # spaces; a subprocess re-run works everywhere.
+    raise SystemExit(subprocess.call([sys.executable] + sys.argv))
+
+
+# Audit-5 fix 22: the bootstrap runs only when this file is executed
+# directly - importing app (tests, tools, WSGI servers) must never
+# trigger a pip install.
+if __name__ == "__main__":
+    _ensure_libraries([
+        ("flask", "Flask"),
+        ("web3", "web3"),
+        ("cv2", "opencv-python"),
+        ("PIL", "Pillow"),
+        ("deepface", "deepface"),
+        ("numpy", "numpy"),
+        ("cryptography", "cryptography")
+    ])
 import io
 import os
 import secrets
+from datetime import timedelta
 
 from flask import (abort, flash, Flask, redirect, render_template,
                    request, send_file, session, url_for)
@@ -18,6 +69,9 @@ app = Flask(__name__)
 app.secret_key = config.SECRET_KEY
 app.config.update(
     MAX_CONTENT_LENGTH=5 * 1024 * 1024,  # login photos: max 5 MB
+    # Audit-5 hygiene: an authenticated session expires after
+    # 30 minutes.
+    PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=bool(config.WEB_SECURE_COOKIES),
@@ -26,6 +80,37 @@ if config.WEB_BEHIND_PROXY:
     from werkzeug.middleware.proxy_fix import ProxyFix
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1,
                             x_host=1)
+
+# Audit-5 fix 21: initialise the databases at import time too
+# (idempotent), so serving via flask run / waitress / gunicorn -
+# which never execute the __main__ block - starts with ready DBs.
+try:
+    init_db.init_all()
+except Exception:
+    pass
+
+
+@app.errorhandler(404)
+def _error_404(_err):
+    return render_template(
+        "error.html", code=404,
+        message="The page you requested could not be found."), 404
+
+
+@app.errorhandler(413)
+def _error_413(_err):
+    return render_template(
+        "error.html", code=413,
+        message="The submitted data is too large. Photographs are "
+                "limited to 5 MB."), 413
+
+
+@app.errorhandler(500)
+def _error_500(_err):
+    return render_template(
+        "error.html", code=500,
+        message="Something went wrong on the server. Please try "
+                "again."), 500
 
 
 @app.after_request
@@ -73,6 +158,37 @@ def index():
     return render_template("index.html", voter=voter)
 
 
+def _client_ip() -> str:
+    """The client address for rate limiting / lockout scoping. The
+    proxy's forwarded address is trusted only when the site is
+    configured to run behind a proxy."""
+    if config.WEB_BEHIND_PROXY and request.access_route:
+        return request.access_route[0]
+    return request.remote_addr or ""
+
+
+# Per-IP login rate limit (audit-5 fix 3): at most 10 login attempts
+# per 10 minutes from one address. In-process on purpose - the
+# website runs as a single local process.
+_LOGIN_ATTEMPTS: dict = {}
+_LOGIN_RATE_MAX = 10
+_LOGIN_RATE_WINDOW = 600  # seconds
+
+
+def _login_rate_limited(ip: str) -> bool:
+    import time
+    now = time.time()
+    hits = [t for t in _LOGIN_ATTEMPTS.get(ip, [])
+            if now - t < _LOGIN_RATE_WINDOW]
+    _LOGIN_ATTEMPTS[ip] = hits
+    return len(hits) >= _LOGIN_RATE_MAX
+
+
+def _login_attempt_record(ip: str) -> None:
+    import time
+    _LOGIN_ATTEMPTS.setdefault(ip, []).append(time.time())
+
+
 def _live_photo_bytes():
     """The voter's LIVE photo as bytes: only the webcam capture (the
     base64 data URL the login page's script puts in the hidden field).
@@ -84,9 +200,17 @@ def _live_photo_bytes():
         _header, _, payload = data.partition(",")
         if payload and "base64" in _header:
             try:
-                return base64.b64decode(payload)
+                raw = base64.b64decode(payload)
             except Exception:
                 return None
+            # Server-side sanity (audit-5 fix 3): the capture must
+            # be a real JPEG (the login page captures image/jpeg)
+            # within the 5 MB cap - anything else is not a camera
+            # photograph and is treated as no capture.
+            if len(raw) > 5 * 1024 * 1024 or \
+                    not raw.startswith(b"\xff\xd8"):
+                return None
+            return raw
     return None
 
 
@@ -115,9 +239,27 @@ def login():
                 pass
             flash("Session expired. Please try again.", "error")
             return redirect(url_for("login"))
+        client_ip = _client_ip()
+        if _login_rate_limited(client_ip):
+            try:
+                from database import nadra_db
+                from services import security_log
+                _cnic = (request.form.get("cnic") or "").strip()
+                security_log.log(
+                    "Website", "login_rate_limited",
+                    "Login refused: too many attempts from this "
+                    "connection (rate limit).", status="warn",
+                    cnic_hash=nadra_db.hash_cnic(_cnic)
+                    if _cnic else "")
+            except Exception:
+                pass
+            flash("Too many login attempts from this connection. "
+                  "Please wait a few minutes and try again.", "error")
+            return redirect(url_for("login"))
+        _login_attempt_record(client_ip)
         photo = _live_photo_bytes()
         voter, error = voter_service.login_with_face(
-            request.form.get("cnic", ""), photo)
+            request.form.get("cnic", ""), photo, client_ip=client_ip)
         if error:
             flash(error, "error")
         else:
@@ -125,6 +267,7 @@ def login():
             # the anonymous session carried, then start the voter's
             # authenticated session fresh.
             session.clear()
+            session.permanent = True
             session["voter_id"] = voter["id"]
             session["constituency"] = voter["constituency"]
             return redirect(url_for("ballots"))
@@ -132,7 +275,7 @@ def login():
 
 
 
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 def logout():
     session.clear()
     return redirect(url_for("index"))
@@ -178,9 +321,14 @@ def ballot(election_id):
     # Audit-3 fix 7: the ballot page heading and the no-candidates
     # message must name THIS ballot's own halqa (the PA ballot shows
     # the provincial halqa, not the session's NA constituency).
+    # Audit-5 fix 35: the internal sentinel NO-HALQA is never shown
+    # to the voter - the template renders a plain "no constituency
+    # assigned" message instead.
     return render_template("ballot.html", voter=voter, election=election,
                            candidates=candidates, already_voted=already,
-                           ballot_constituency=halqa,
+                           ballot_constituency=(
+                               None if halqa == "NO-HALQA" else halqa),
+                           no_halqa=(halqa == "NO-HALQA"),
                            my_votes=None, list_my_candidates=None)
 
 
@@ -229,10 +377,26 @@ def receipt():
                 row["voter_id"] == voter["id"]:
             election = voting_db.get_election(row["election_id"])
             pending = row["status"] == "committed"
+            # Audit-5 fix 19: the heading must tell the truth about
+            # THIS row's status - previously every non-"committed"
+            # row (including failed ones) was labelled "Revealed
+            # and Counted".
+            status_heading = {
+                "revealed": "Vote Revealed and Counted on Sepolia",
+                "committed": "Vote Committed on Sepolia",
+                "sending": "Vote Submitted - Confirmation Pending",
+                "sent_unconfirmed":
+                    "Vote Submitted - Confirmation Pending",
+                "reveal_failed":
+                    "Vote Committed on Sepolia - Reveal Pending",
+                "failed": "Vote Submission Failed",
+            }.get(row["status"], "Vote Recorded on Sepolia")
             # The selection stays hidden until the Reveal phase - the
             # receipt never exposes the unrevealed choice.
             return render_template(
                 "receipt.html",
+                vote_status=row["status"],
+                status_heading=status_heading,
                 vote={"election_id": row["election_id"],
                       "receipt": "Commitment " + row["commitment"],
                       "created_at": row["created_at"],
@@ -294,6 +458,10 @@ def badge(election_id):
                      download_name=f"i-voted-badge-{election_id}.png")
 
 
+_IMAGE_MIMES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".png": "image/png"}
+
+
 @app.route("/candidate-photo/<int:candidate_id>")
 def candidate_photo(candidate_id):
     """Serve a candidate's photo (stored by the Admin application).
@@ -311,7 +479,11 @@ def candidate_photo(candidate_id):
                         os.path.basename(row["photo_path"]))
     if not os.path.isfile(path):
         abort(404)
-    return send_file(path)
+    # Only whitelisted image types are ever served (audit-5 hygiene).
+    mime = _IMAGE_MIMES.get(os.path.splitext(path)[1].lower())
+    if mime is None:
+        abort(404)
+    return send_file(path, mimetype=mime)
 
 
 @app.route("/candidate-symbol/<int:candidate_id>")
@@ -329,11 +501,27 @@ def candidate_symbol(candidate_id):
                         os.path.basename(row["symbol_path"]))
     if not os.path.isfile(path):
         abort(404)
-    return send_file(path)
+    mime = _IMAGE_MIMES.get(os.path.splitext(path)[1].lower())
+    if mime is None:
+        abort(404)
+    return send_file(path, mimetype=mime)
+
+
+_RESULTS_CACHE = {"at": 0.0, "data": None}
 
 
 @app.route("/results")
 def results():
+    # Audit-5 hygiene: results reads hit the chain per election, so
+    # a brief in-process cache (~15s) keeps a busy results page from
+    # hammering the RPC endpoint. Errors are cached too, but only
+    # for the same short window.
+    import time
+    now = time.time()
+    if _RESULTS_CACHE["data"] is not None and \
+            now - _RESULTS_CACHE["at"] < 15:
+        return render_template("results.html",
+                               data=_RESULTS_CACHE["data"])
     from database import voting_db
     elections = voting_db.get_elections()
     data = []
@@ -348,6 +536,7 @@ def results():
         data.append({"election": dict(e), "visible": visible,
                      "results": res if (ok and visible) else None,
                      "error": res if (visible and not ok) else None})
+    _RESULTS_CACHE.update(at=now, data=data)
     return render_template("results.html", data=data)
 
 

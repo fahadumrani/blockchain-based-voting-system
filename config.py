@@ -1,4 +1,4 @@
-"""Central configuration for the Blockchain Voting Prototype.
+"""Central configuration for the Blockchain-Based Voting System.
 
 All tunable settings live here so future features (blockchain
 networking, etc.) can be added without touching application code.
@@ -167,3 +167,49 @@ def normalize_mode(mode) -> str:
     """
     m = (mode or "").strip().lower()
     return m if m in ELECTION_MODES else ""
+
+
+# --- Constituency (halqa) rules --------------------------------------
+# ONE implementation used everywhere (audit-5 fix 16/17): the NADRA
+# record validation, wallet ballot eligibility and the website's
+# halqa-for-ballot lookup must never disagree about what a valid
+# halqa looks like or which prefixes are provincial.
+#   National   : NA-<number>            (e.g. NA-254)
+#   Provincial : PB-/PP-/PS-/PK-/PA-<number>
+# PB = Balochistan, PP = Punjab, PS = Sindh (legacy), PK = Khyber
+# Pakhtunkhwa (legacy), PA = generic provincial assembly. Legacy
+# PS-/PK- records stay eligible everywhere, consistently.
+import re as _re
+
+_NATIONAL_RE = _re.compile(r"^NA-\d+$")
+_PROVINCIAL_RE = _re.compile(r"^(PB|PP|PS|PK|PA)-\d+$")
+PROVINCIAL_PREFIXES = ("PB-", "PP-", "PS-", "PK-", "PA-")
+
+
+def normalize_national_constituency(value):
+    """'na-254' / ' NA-254 ' -> 'NA-254'; anything else -> None."""
+    v = (value or "").strip().upper()
+    return v if _NATIONAL_RE.match(v) else None
+
+
+def normalize_provincial_constituency(value):
+    """'pb-13' -> 'PB-13'; '' stays '' (no provincial halqa);
+    anything else -> None."""
+    v = (value or "").strip().upper()
+    if not v:
+        return ""
+    return v if _PROVINCIAL_RE.match(v) else None
+
+
+def is_provincial_constituency(value) -> bool:
+    v = (value or "").strip().upper()
+    return bool(_PROVINCIAL_RE.match(v))
+
+
+def normalize_candidate_constituency(value, ballot_type):
+    """Normalise a candidate's constituency for its ballot type:
+    NA ballot -> NA-<num>; PA ballot -> a provincial prefix.
+    Returns the normalised value, or None when invalid."""
+    if (ballot_type or "").strip().upper() == "NA":
+        return normalize_national_constituency(value)
+    return normalize_provincial_constituency(value) or None

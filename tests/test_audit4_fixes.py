@@ -172,8 +172,8 @@ def section_a_broadcast_loss(svc, na_e, na_c, fahad):
 # ----------------------------------------------------------------------
 def section_b_status_separation(svc):
     print("== B. 'reveal_failed' status separation (fix 2) ==")
-    ghulam = _voter_of("54401-6123456-1")
-    sakina = _voter_of("54401-6234567-2")
+    ghulam = _voter_of("35202-0000024-1")
+    sakina = _voter_of("35202-0000025-2")
 
     # --- B1: a commit recorded as reverted -> plain "failed" row
     ok, _m = es.create_election("Audit4 Election 2", "NA",
@@ -306,18 +306,18 @@ def section_c_recovery_code_db():
     os.remove(photo)
     fails_before = len(_log_rows("officer_photo_recovery_failed"))
     ok, _m = nadra_db.recover_officer_photo(
-        "54401-5555555-5", src, recovery_code="officer-code-99")
+        "35202-0000023-5", src, recovery_code="officer-code-99")
     check("recovery with the WRONG code is refused", not ok)
     check("the refusal is written to the Security & Log",
           len(_log_rows("officer_photo_recovery_failed"))
           == fails_before + 1)
     check("the photograph is still missing after the refusal",
           nadra_db.officer_photo_abspath() is None)
-    ok, _m = nadra_db.recover_officer_photo("54401-5555555-5", src)
+    ok, _m = nadra_db.recover_officer_photo("35202-0000023-5", src)
     check("recovery with NO code is refused once a code is set",
           not ok and nadra_db.officer_photo_abspath() is None)
     ok, _m = nadra_db.recover_officer_photo(
-        "54401-5555555-5", src, recovery_code="officer-code-42")
+        "35202-0000023-5", src, recovery_code="officer-code-42")
     check("recovery with CNIC + correct code succeeds", ok)
     check("the photograph is restored for face login",
           nadra_db.officer_photo_abspath() is not None)
@@ -334,17 +334,17 @@ def section_c_recovery_code_db():
     check("legacy state: no recovery code set",
           not nadra_db.officer_recovery_code_is_set())
     os.remove(photo)
-    ok, _m = nadra_db.recover_officer_photo("5440155555555", src)
+    ok, _m = nadra_db.recover_officer_photo("3520200000235", src)
     check("legacy CNIC-only recovery succeeds (this once)", ok)
     ok, _m = nadra_db.set_officer_recovery_code("legacy-code-777")
     check("a code is set immediately after the legacy recovery",
           ok and nadra_db.officer_recovery_code_is_set())
     os.remove(photo)
-    ok, _m = nadra_db.recover_officer_photo("54401-5555555-5", src)
+    ok, _m = nadra_db.recover_officer_photo("35202-0000023-5", src)
     check("CNIC-only recovery no longer works once a code exists",
           not ok and nadra_db.officer_photo_abspath() is None)
     ok, _m = nadra_db.recover_officer_photo(
-        "54401-5555555-5", src, recovery_code="legacy-code-777")
+        "35202-0000023-5", src, recovery_code="legacy-code-777")
     check("recovery with the new code succeeds again", ok)
 
     # --- the code is NOT a login credential
@@ -460,7 +460,7 @@ def section_c2_recovery_code_gui():
         check("with a code set, the recovery window has a code "
               "entry", login._recovery_mode is True
               and hasattr(login, "_recovery_code"))
-        login._recovery_cnic.insert(0, "54401-5555555-5")
+        login._recovery_cnic.insert(0, "35202-0000023-5")
         login._recovery_code.insert(0, "gui-code-9999")
         with _MsgBox(nd.messagebox) as box:
             login._recover_officer_photo()
@@ -520,7 +520,7 @@ def section_c2_recovery_code_gui():
 # ----------------------------------------------------------------------
 def section_d_drift_fails_closed(svc, na_e):
     print("== D. Drift check fails closed (fix 5) ==")
-    ismail = _voter_of("54401-6345678-3")
+    ismail = _voter_of("35202-0000027-3")
     check("the drift-test voter is registered",
           voting_db.get_wallet(ismail["id"])["status"]
           == "registered")
@@ -606,8 +606,8 @@ def section_f_key_rotation():
     total = len(voting_db.get_all_voters())
     check("first sync creates the voters under key A",
           created == total and total > 0 and existing == 0)
-    citizen = nadra_db.get_citizen("54401-5555555-5")
-    row_a = _voter_of("54401-5555555-5")
+    citizen = nadra_db.get_citizen("35202-0000023-5")
+    row_a = _voter_of("35202-0000023-5")
     check("created rows carry the NADRA link",
           row_a is not None
           and row_a["nadra_id"] == citizen["id"])
@@ -621,17 +621,17 @@ def section_f_key_rotation():
         fh.write("rotation-key-B-fedcba9876543210")
     check("after the key change, lookup by CNIC fails (orphaned "
           "under the old key)",
-          _voter_of("54401-5555555-5") is None)
+          _voter_of("35202-0000023-5") is None)
     created2, _skipped2, existing2 = vs.sync_voters_from_nadra()
     total2 = len(voting_db.get_all_voters())
     check("re-sync creates NO duplicates", created2 == 0
           and total2 == total and existing2 == total)
-    row_b = _voter_of("54401-5555555-5")
+    row_b = _voter_of("35202-0000023-5")
     check("the SAME row now carries the new key's hash and link",
           row_b is not None and row_b["id"] == row_a["id"]
           and row_b["nadra_id"] == citizen["id"]
           and row_b["cnic_hash"] == nadra_db.hash_cnic(
-              "54401-5555555-5"))
+              "35202-0000023-5"))
     check("login lookup works again after the repair sync",
           voting_db.get_voter_by_nadra_id(citizen["id"])["id"]
           == row_a["id"])
@@ -656,18 +656,32 @@ def main():
                                 "sepolia", 1, address)
     assert ok, _m
     na_e = _election_by_title("Audit4 Election")
+    pa_e = _election_by_title("Audit4 Election (PA)")
     na_c = _add_onchain(svc, na_e, "NA Candidate", "Party A",
                         "Star", "NA-254")
+    # Complete dual-ballot setup: the PA record carries its own
+    # candidate too (mirrors the NA side).
+    _add_onchain(svc, pa_e, "PA Candidate", "Party B",
+                 "Moon", "PB-13")
 
     vs.sync_voters_from_nadra()
-    for cnic in ("54401-5555555-5", "54401-6123456-1",
-                 "54401-6234567-2", "54401-6345678-3",
-                 "54401-6456789-4"):
-        v = _voter_of(cnic)
+    # Block case (audit-5 dual-ballot pre-check): with every
+    # synced voter still unregistered, Start Voting MUST refuse
+    # - the pre-check covers BOTH ballots of the shared election.
+    ok_b, msg_b = es.start_election(na_e["id"])
+    check("Start Voting is blocked while eligible voters are "
+          "unregistered", not ok_b
+          and "not registered on-chain" in msg_b)
+    check("the blocked start changed no election status",
+          voting_db.get_election(na_e["id"])["status"] == "pending")
+    # Success-case setup: provision EVERY synced voter (all seed
+    # citizens hold NA-254 + PB-13, so all are eligible for both
+    # ballots and all must be registered before Start can pass).
+    for v in voting_db.get_all_voters():
         ok_p, res_p = wallet_service.provision_wallet(
             svc, na_e, v["id"])
         assert ok_p, res_p
-    fahad = _voter_of("54401-5555555-5")
+    fahad = _voter_of("35202-0000023-5")
     check("voters provisioned and registered",
           voting_db.get_wallet(fahad["id"])["status"]
           == "registered")

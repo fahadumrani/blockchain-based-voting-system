@@ -1,6 +1,24 @@
-﻿# Blockchain-Based Voting System — V2 Prototype
+# Blockchain-Based Voting System
 
-A working **college exhibition prototype** of a blockchain-based e-voting
+A final-year academic project: a Sepolia (Ethereum testnet) commit–reveal
+voting system with three applications — a simulated NADRA registry desktop
+app, an Admin desktop app, and a Flask voter website with live-camera face
+verification login. Elections, ballots, and results are recorded on-chain;
+the operative VotingContract on Sepolia is
+`0x09eA7281f8e827CD66823797A312baF54BFbE7b0`.
+
+> **Privacy and safety note:** The NADRA registry in this project is
+> **simulated** for demonstration. This repository contains **no real
+> citizen data and no secrets**: all demo citizens, CNIC numbers, and phone
+> numbers in the seed data and tests are synthetic placeholders, databases
+> and photos are excluded, and private keys are read only from a local
+> `.env` file (see `.env.example`) that is never committed.
+
+---
+
+﻿# Blockchain-Based Voting System
+
+A complete blockchain-based electronic voting
 system for Pakistan-style NA/PA ballots. It is **blockchain-only**: every
 election runs on the real Solidity `VotingContract` on Ethereum Sepolia
 (chain `11155111`) via **commit–reveal**; receipts carry the real
@@ -17,8 +35,8 @@ and there is no mode choice anywhere in the apps.)
 
 - **Commit–reveal hides the vote only during the commit phase.** After the
   reveal phase, the wallet address and the chosen candidate are **public**
-  on Sepolia. This prototype does **not** provide permanent ballot secrecy.
-- This is an **educational prototype, not a production-grade election
+  on Sepolia. This system does **not** provide permanent ballot secrecy.
+- This is an **final-year academic project, not a production-grade election
   system**. Do not use it for a real national election without substantial
   independent security review.
 - Custodial voter wallets live on **this** laptop. Anyone with direct
@@ -58,7 +76,12 @@ Separation rules enforced by design:
 
 ## Requirements
 
-- Windows 10/11 with **Python 3.10+** (tested on 3.13)
+- Windows 10/11 with **Python 3.10+** (tested on 3.13).
+  Python is installed by the user; every application then
+  installs its own missing libraries automatically on its
+  first start, so a fresh computer needs no manual pip step.
+  To install every library at once instead, run
+  `install_libraries.bat`.
 - `pip install -r requirements.txt` → Flask, Web3.py, py-solc-x,
   cryptography (all free/open-source)
 - **Internet is required** (the blockchain is online), but **Rs. 0**:
@@ -66,11 +89,18 @@ Separation rules enforced by design:
 ## Quick start
 
 ```text
+0. Run "checking_system.bat" first: it verifies Python and
+   every required library and reports whether this computer
+   is ready to run the project. Python itself is installed
+   by the user; each application installs its own missing
+   libraries automatically when it starts.
 1. pip install -r requirements.txt   (+ deepface opencv-python pillow
                                       for the face login)
 2. Copy .env.example to .env and fill in your Sepolia settings.
 3. Start the NADRA app -> sign in BY FACE; citizens are managed
-   here (the demo citizen records are included in data/nadra.db).
+   here. A fresh copy ships with an EMPTY NADRA database:
+   the first launch is the one-time officer enrolment, and
+   citizen records are added afterwards.
 4. Start the Admin app  -> sign in BY FACE; run the voter sync
    (creates the voter accounts from the NADRA records), then
    Provision (creates and funds the custodial wallets and
@@ -176,7 +206,7 @@ deploys, prints the **contract address** and an Etherscan link, and saves
 ## Demonstrating Sepolia Mode end-to-end (exhibition script)
 
 ```text
-1. START-NADRA.bat  -> make sure demo citizens exist (e.g. 42101-1111117-1)
+1. START-NADRA.bat  -> make sure demo citizens exist (e.g. 35202-0000004-1)
 2. DEPLOY-CONTRACT.bat -> note the contract address
 3. START-ADMIN.bat  -> Blockchain tab: Connect -> paste Contract Addr +
    Onchain ID -> Elections tab: create election (Mode=Sepolia)
@@ -208,7 +238,7 @@ practical backup connection for the exhibition.)
 
 | Suite | Command | Where it runs | Result at delivery |
 |---|---|---|---|
-| Full automated battery — 19 suites covering the complete election cycle, the on-chain dual ballot, face login, NADRA features, the Admin guide, health check, publish gate, candidate photos/symbols, the hosting hardening and the audit-3 / audit-4 recovery checks | `python tests/test_*.py` | Local (temp DBs + in-memory chain) | **487/487 PASS** (2026-11-02) |
+| Full automated battery — 20 suites plus a pytest regression test covering the complete election cycle, the on-chain dual ballot, face login, NADRA features, the Admin guide, health check, publish gate, candidate photos/symbols, the hosting hardening and the audit-3 / audit-4 / audit-5 recovery checks | `python tests/test_*.py` | Local (temp DBs + in-memory chain) | **587/587 PASS** (2026-11-08) |
 | **Contract tests on an in-memory EVM** (deployment, phases, candidate lock, commit/reveal rules, Python↔Solidity hash parity, duplicate/wrong-nonce/wrong-candidate/wrong-constituency rejection, count-once, results, close) | `python tests/test_sepolia.py` | **Mocked/local EVM** (EthereumTesterProvider + py-evm) | **25/25 PASS** |
 | **Dual-ballot on-chain journey** (one election, NA+PA records attached, both ballots committed + revealed by one voter, per-ballot counts checked separately, wrong-halqa reveals revert, NA-only voter cannot commit PA, Finalize blocked while unrevealed) | `python tests/test_dual_ballot_onchain.py` | **Mocked/local EVM** through the real service layer | **38/38 PASS** |
 | **Audit-3 recovery checks** (commit-timeout recovery with NO second transaction and no secret overwrite, failed-reveal retry counted exactly once, duplicate-reveal safety, CSRF rejection logged with hash only, constituency on-chain re-sync inside Setup + refusal after Start, failed deployment never reported as success, PA ballot heading shows the PA halqa, guarded officer photo recovery) | `python tests/test_audit3_fixes.py` | **Mocked/local EVM** + Flask test client + temp DBs | **63/63 PASS** |
@@ -229,9 +259,18 @@ separately - was executed on it the same day. The battery above runs
 on a local EVM; the live run is the on-chain proof, and both are
 reported as what they are.
 
+The final shipped deployment is a fresh instance of the same
+verified contract code, deployed on 2026-11-02 at
+`0x09eA7281f8e827CD66823797A312baF54BFbE7b0`
+(deploy tx `0x2424964e5f985d51c73b1d53d3875c4c764d64bebaadf5d663efb56f763e33dd`).
+It starts empty: no elections and no registered voters. The shipped
+databases are likewise empty, so the first run is a clean
+installation: officer enrolment, citizen records, voter
+provisioning, then the first election.
+
 ### Audit fix pass — live proof (2026-11-02)
 
-New contract: `0x57c201976F8BCDa674d3d4290dC5A676F9940b8F`
+Proof contract: `0x57c201976F8BCDa674d3d4290dC5A676F9940b8F`
 (deploy tx `0x151a21a1d2e254fa000c4a80ccad5869e74ecd2972cae3e13708626181d3a0db`).
 One live dual-ballot election (on-chain id 1) was run end to end on
 it through the project's own services: create
@@ -347,7 +386,7 @@ block chain based voting project/
 ├── templates/ + static/       # voter-facing website (theme unchanged)
 ├── data/                      # nadra.db, voting.db, voter_keys.enc (auto-created)
 ├── backups/                   # dated backups (never modified after creation)
-└── tests/                     # 18 suites incl. test_sepolia.py + test_dual_ballot_onchain.py + test_audit3_fixes.py
+└── tests/                     # 20 suites + 1 pytest test incl. test_sepolia.py + test_dual_ballot_onchain.py + test_audit5_fixes.py
 ```
 
 ## One-line file guide (for the viva)
@@ -370,7 +409,7 @@ block chain based voting project/
 - **services/reveal_service.py** — Admin-side Reveal & Count orchestration (decrypts pending reveals server-side, voter wallet signs, safe re-runs).
 - **services/security_log.py** — unified persistent Website/Blockchain event log (secrets never logged).
 - **templates/**, **static/** — voter website UI (theme unchanged from V1).
-- **tests/** — 19 suites: voter service, contract/EVM, the on-chain dual-ballot journey, full cycle, face logins, Admin guide, fixes, hardening, health, publish gate, candidate photos/symbols, NADRA features, audit-3 and audit-4 recovery checks.
+- **tests/** — 20 suites plus a pytest regression test: voter service, contract/EVM, the on-chain dual-ballot journey, full cycle, face logins, Admin guide, fixes, hardening, health, publish gate, candidate photos/symbols, NADRA features, audit-3, audit-4 and audit-5 fix checks.
 - **.env.example** — placeholder-only template for secrets (`.env` itself is never committed).
 - **DEPLOY-CONTRACT.bat / RUN-PROJECT.bat / START-ADMIN.bat / START-NADRA.bat** — Windows launchers (deploy, website, admin, NADRA).
 ## Feature status table

@@ -1,5 +1,5 @@
 @echo off
-title Blockchain Voting Prototype - NADRA Chief Executive
+title Blockchain-Based Voting System - NADRA Chief Executive
 cd /d "%~dp0"
 echo Starting the NADRA Chief Executive desktop application...
 python -m database.init_db

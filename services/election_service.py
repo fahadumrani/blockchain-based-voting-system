@@ -258,6 +258,13 @@ def create_sepolia_election_onchain(svc, title: str, onchain_id,
                 if assigned == int(onchain_id):
                     break
                 time.sleep(2)
+        if assigned != int(onchain_id):
+            # Audit-5 hygiene: never save a last-polled id that did
+            # not match - that is exactly how a local record once
+            # ended up pointing at an old, closed election.
+            raise RuntimeError(
+                f"the contract did not confirm the new election id "
+                f"{onchain_id} (last value read: {assigned})")
     except Exception as exc:
         security_log.log("Blockchain", "create_election_failed",
                          f"createElection({onchain_id}) failed: {exc}",
@@ -503,18 +510,22 @@ def list_elections(mode: str = None) -> list:
     return voting_db.get_elections(mode)
 
 
-def _unregistered_eligible_count(svc, election) -> int:
-    """How many voters eligible for THIS ballot are not registered
-    on-chain (audit fix: Start Voting pre-check). A voter is eligible
-    when his halqa for this ballot has candidates in this election
-    (or, with no candidates yet, when he has a halqa at all)."""
+def _unregistered_eligible_voters(svc, election) -> set:
+    """The ids of voters eligible for THIS ballot who are not
+    registered on-chain (audit fix: Start Voting pre-check). A voter
+    is eligible when his halqa for this ballot has candidates in
+    this election (or, with no candidates yet, when he has a halqa
+    at all). Raises on infrastructure failure - the caller must
+    fail CLOSED (audit-5 fix 8)."""
     from services import voter_service
     contract = svc.get_contract(election["contract_address"])
     consts = {c["constituency"]
               for c in voting_db.get_candidates(election["id"])}
-    count = 0
+    found = set()
     with voting_db.get_connection() as conn:
-        voters = conn.execute("SELECT * FROM voters").fetchall()
+        voters = conn.execute(
+            "SELECT * FROM voters WHERE COALESCE(retired, 0) = 0"
+        ).fetchall()
     for voter in voters:
         halqa = voter_service.halqa_for_ballot(
             voter["constituency"],
@@ -529,14 +540,17 @@ def _unregistered_eligible_count(svc, election) -> int:
         wallet = voting_db.get_wallet(voter["id"])
         registered = False
         if wallet is not None:
+            # An isRegistered read failure counts as NOT registered:
+            # the check fails closed rather than waving the voter
+            # through (audit-5 fix 8).
             try:
                 registered = bool(contract.functions.isRegistered(
                     wallet["address"]).call())
             except Exception:
                 registered = False
         if not registered:
-            count += 1
-    return count
+            found.add(voter["id"])
+    return found
 
 
 def start_election(election_id: int) -> tuple:
@@ -551,11 +565,28 @@ def start_election(election_id: int) -> tuple:
         return False, ("This is a legacy local election; the local "
                        "mode was removed and it cannot be started.")
     if _active_svc is not None:
+        # Audit-5 fixes 7+8: the pre-check covers BOTH ballots of
+        # the shared on-chain election (the NA and PA records), and
+        # it FAILS CLOSED - any error aborts the start with the
+        # error surfaced. The old code defaulted unregistered=0 on
+        # exception, silently starting elections that eligible
+        # voters could never vote in.
         try:
-            unregistered = _unregistered_eligible_count(_active_svc,
-                                                        election)
-        except Exception:
-            unregistered = 0  # the phase call itself reports problems
+            unregistered_ids = set()
+            for rec in _paired_records(election):
+                unregistered_ids |= _unregistered_eligible_voters(
+                    _active_svc, rec)
+            unregistered = len(unregistered_ids)
+        except Exception as exc:
+            security_log.log(
+                "Blockchain", "start_blocked_check_failed",
+                f"Start Voting blocked for election {election_id}: "
+                f"the registration pre-check failed ({exc}). "
+                "Nothing was started.", status="error")
+            return False, (f"Start Voting blocked: the registration "
+                           f"pre-check could not be completed "
+                           f"({exc}). Nothing was started - check "
+                           "the connection and try again.")
         if unregistered:
             security_log.log(
                 "Blockchain", "start_blocked_unregistered",
@@ -791,26 +822,24 @@ def election_stats(election_id: int) -> dict:
             "SELECT COUNT(*) AS n FROM pending_reveals"
             " WHERE election_id=? AND status='revealed'",
             (election_id,)).fetchone()["n"]
-        # Eligible voters = registered voters whose constituency has
-        # candidates in this election.
+        # Eligible voters = voters whose halqa FOR THIS BALLOT has
+        # candidates in this election. Audit-5 fix 14: for a PA
+        # election the candidate constituencies are provincial, so
+        # voters must be counted by their PROVINCIAL constituency
+        # field - counting voters.constituency (the NA halqa) made
+        # PA turnout meaningless.
+        halqa_field = ("provincial_constituency"
+                       if election["ballot_type"] == "PA"
+                       else "constituency")
         eligible = 0
         for constituency in constituencies:
             eligible += conn.execute(
-                "SELECT COUNT(*) AS n FROM voters WHERE constituency=?",
+                f"SELECT COUNT(*) AS n FROM voters WHERE "
+                f"{halqa_field}=? AND COALESCE(retired, 0) = 0",
                 (constituency,)).fetchone()["n"]
     turnout = (total / eligible * 100) if eligible else 0.0
     return {"total_votes": total, "eligible": eligible,
             "turnout_percent": round(turnout, 1)}
-
-
-def verify_blockchain() -> tuple:
-    """The V1 local ledger was removed with local mode. Sepolia
-    elections are verified against the contract instead - see
-    verify_deployed_contract()."""
-    return False, ("The local ledger no longer exists: the local "
-                   "mode was removed. Sepolia elections are "
-                   "verified on-chain (Blockchain Controls -> "
-                   "Verify Contract).")
 
 
 def verify_deployed_contract(election_id: int) -> tuple:

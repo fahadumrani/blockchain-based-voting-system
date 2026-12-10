@@ -53,6 +53,31 @@ def reveal_all(election_id: int) -> dict:
     summary = {"total": len(pending), "revealed": 0, "failed": 0,
                "skipped": 0, "rows": []}
     contract = svc.get_contract(election["contract_address"])
+    # Audit-5 fix 9b: check the CONTRACT phase before touching any
+    # row. Outside the Reveal phase every revealVote would revert;
+    # the old code burned a failing transaction per row and marked
+    # rows reveal_failed for what was really an operator sequencing
+    # mistake. Refuse clearly and touch nothing.
+    try:
+        phase = int(contract.functions.getPhase(
+            election["onchain_id"]).call())
+    except Exception as exc:
+        return {"error": "Reveal & Count refused: the election "
+                         f"phase could not be read on-chain ({exc}). "
+                         "No votes were touched."}
+    if phase != 2:  # 2 == Reveal
+        phase_name = ["Setup", "Voting", "Reveal", "Closed"][phase] \
+            if 0 <= phase <= 3 else str(phase)
+        security_log.log(
+            "Blockchain", "reveal_wrong_phase",
+            f"Reveal & Count refused for election {election_id}: "
+            f"the contract is in phase {phase_name}, not Reveal. "
+            "No rows were touched.", status="warn")
+        return {"error": "Reveal & Count refused: the election is "
+                         f"in its {phase_name} phase on-chain, not "
+                         "the Reveal phase. Stop the election first "
+                         "to begin the Reveal phase. No votes were "
+                         "touched."}
     for row in pending:
         # Already revealed on-chain? -> safe retry: skip.
         wallet = voting_db.get_wallet(row["voter_id"])

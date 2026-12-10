@@ -14,7 +14,7 @@ function confirmVote(form) {
     "This action cannot be undone.");
 }
 
-// Auto-format the CNIC input (54401-5555555-5) while typing.
+// Auto-format the CNIC input (35202-0000023-5) while typing.
 document.addEventListener("DOMContentLoaded", function () {
   var cnicInput = document.getElementById("cnic");
   if (cnicInput) {

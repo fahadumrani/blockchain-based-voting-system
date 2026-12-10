@@ -30,7 +30,7 @@ from services import face_service, voter_service  # noqa: E402
 import app as webapp  # noqa: E402
 
 PASSED = []
-CNIC = "54401-1111111-1"  # Muhammad Akram, adult, NA-262
+CNIC = "35202-0000011-1"  # Muhammad Akram, adult, NA-254
 
 
 def check(name, condition):
@@ -137,7 +137,7 @@ def main():
         "Hardening Election", "NA", mode="sepolia", onchain_id=95,
         contract_address="0x00000000000000000000000000000000000000FF")
     eid = voting_db.get_elections()[0]["id"]
-    voting_db.add_candidate(eid, "Cand", "Party", "Bat", "NA-262")
+    voting_db.add_candidate(eid, "Cand", "Party", "Bat", "NA-254")
     cid = voting_db.get_candidates(eid)[0]["id"]
     voting_db.set_election_status(eid, "active")
     r = client.post(f"/vote/{eid}", data={"candidate_id": str(cid)})

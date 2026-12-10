@@ -7,7 +7,7 @@
   <form method="POST" enctype="multipart/form-data" id="loginForm">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label for="cnic">CNIC Number</label>
-    <input type="text" id="cnic" name="cnic" placeholder="54401-5555555-5" maxlength="15" required>
+    <input type="text" id="cnic" name="cnic" placeholder="35202-0000023-5" maxlength="15" required>
 
     <label>Live Photograph</label>
     <div class="scan-wrap" id="scanWrap">
@@ -107,7 +107,7 @@
   });
 
   // CNIC auto-hyphen: the voter types digits only, the hyphens
-  // appear by themselves (54401-5555555-5). The server also
+  // appear by themselves (35202-0000023-5). The server also
   // normalizes, so a pasted value in any format still works.
   const cnicField = document.getElementById('cnic');
   cnicField.addEventListener('input', () => {

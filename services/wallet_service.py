@@ -72,26 +72,68 @@ def decrypt_secret(token: str) -> dict:
 
 
 # ---------------- voter key store ----------------
+import threading
+
+_STORE_LOCK = threading.Lock()
+# Reserved store entry holding an encrypted check value (audit-5
+# fix 12): if it does not decrypt, VOTING_KEY is wrong and loading
+# fails LOUDLY instead of corrupting entries one by one later.
+_STORE_CHECK_KEY = "__store_check__"
+_STORE_CHECK_PLAIN = "voting-key-store-v1"
+
+
+def _verify_store(store: dict) -> None:
+    token = store.get(_STORE_CHECK_KEY)
+    if token is None:
+        return  # legacy store: gains a check value on the next save
+    try:
+        plain = _get_fernet().decrypt(token.encode("utf-8")).decode()
+    except InvalidToken:
+        raise RuntimeError(
+            "The voter key store could not be opened: VOTING_KEY "
+            "does not match the key that encrypted the stored voter "
+            "wallets. Restore the correct VOTING_KEY in .env - the "
+            "stored keys were NOT modified.")
+    if plain != _STORE_CHECK_PLAIN:
+        raise RuntimeError(
+            "The voter key store check value is invalid; the file "
+            "may be corrupted. It was NOT modified.")
+
+
 def _load_store() -> dict:
     if os.path.exists(KEYS_PATH):
         with open(KEYS_PATH, encoding="utf-8") as fh:
-            return json.load(fh)
+            store = json.load(fh)
+        _verify_store(store)
+        return store
     return {}
 
 
 def _save_store(store: dict) -> None:
+    """Atomic save (audit-5 fix 12): write a temp file in the same
+    folder, flush it to disk, then os.replace() it over the store -
+    a crash mid-write can never leave a truncated key store."""
     os.makedirs(config.DATA_DIR, exist_ok=True)
-    with open(KEYS_PATH, "w", encoding="utf-8") as fh:
+    store = dict(store)
+    store[_STORE_CHECK_KEY] = _get_fernet().encrypt(
+        _STORE_CHECK_PLAIN.encode("utf-8")).decode()
+    tmp_path = KEYS_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
         json.dump(store, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, KEYS_PATH)
 
 
 def store_voter_key(address: str, private_key_hex: str) -> None:
     if not private_key_hex.startswith("0x"):
         private_key_hex = "0x" + private_key_hex
-    store = _load_store()
-    store[address.lower()] = _get_fernet().encrypt(
+    token = _get_fernet().encrypt(
         private_key_hex.encode("utf-8")).decode()
-    _save_store(store)
+    with _STORE_LOCK:
+        store = _load_store()
+        store[address.lower()] = token
+        _save_store(store)
 
 
 def get_voter_key(address: str) -> str:
@@ -146,9 +188,12 @@ def ballot_eligibility(voter_row) -> tuple:
     prov = ""
     if "provincial_constituency" in voter_row.keys():
         prov = voter_row["provincial_constituency"] or ""
-    na_ok = const.startswith("NA")
-    pa_ok = prov.startswith(("PA", "PB", "PS", "PK")) or \
-        const.startswith(("PA", "PB"))
+    # Audit-5 fix 16: the shared config rules (same implementation
+    # as NADRA validation and halqa_for_ballot): PP- added, and the
+    # legacy PS-/PK- prefixes are eligible here exactly as there.
+    na_ok = config.normalize_national_constituency(const) is not None
+    pa_ok = config.is_provincial_constituency(prov) or \
+        config.is_provincial_constituency(const)
     return na_ok, pa_ok
 
 
@@ -302,8 +347,14 @@ def provision_wallet(svc, election, voter_id: int) -> tuple:
                                fix 3 re-sync inside a Setup window)
       funded /
       registration_failed   -> keep the wallet, retry registration only
-      pending               -> skip and log a warning
-      funding_failed        -> DELETE the old record and retry from scratch
+      pending /
+      funding_failed        -> REPAIR the same wallet (audit-5 fixes
+                               10/11): check its on-chain balance and
+                               top up only the shortfall - the record
+                               is never deleted, because a funding
+                               transfer whose receipt timed out may
+                               already have landed, and a fresh wallet
+                               would strand those funds
     Every significant step is logged to Security & Log (source=Blockchain).
 
     Returns (ok, message_or_dict). ok is False when EITHER step fails -
@@ -312,39 +363,115 @@ def provision_wallet(svc, election, voter_id: int) -> tuple:
     """
     import services.security_log as sec_log
 
-    # --- Reuse / skip / clean up existing wallet ---
+    # --- Already-registered wallets: verify only, never fund ---
+    row = voting_db.get_wallet(voter_id)
+    if row and row["status"] == "registered":
+        # Audit-3 fix 3: verify the on-chain halqas still match
+        # the voter's current NADRA halqas before calling this
+        # wallet ready (a correction used to strand the voter).
+        return _resync_registered_wallet(svc, election, voter_id,
+                                         row["address"])
+
+    # --- Audit-5 fix 6: phase guard BEFORE any funds move ---
+    # Funding or registering a voter outside the Setup phase can
+    # never succeed on-chain (registration closes when voting
+    # starts) and would strand test ETH in a wallet that can never
+    # be registered. Unless the phase is Setup, refuse clearly and
+    # move no funds.
+    if election is not None and election["contract_address"] \
+            and election["onchain_id"] is not None:
+        try:
+            _phase = int(svc.get_contract(
+                election["contract_address"]).functions.getPhase(
+                    election["onchain_id"]).call())
+        except Exception as exc:
+            sec_log.log("Blockchain", "wallet_provision_phase_unknown",
+                        f"Voter {voter_id}: the election phase could "
+                        f"not be read ({exc}); provisioning stopped "
+                        "before any funds moved.", status="error")
+            return False, (f"Provisioning stopped for voter "
+                           f"{voter_id}: the election phase could "
+                           "not be verified on-chain. No funds were "
+                           "moved.")
+        if _phase != 0:  # 0 == Setup
+            sec_log.log("Blockchain", "wallet_provision_wrong_phase",
+                        f"Voter {voter_id}: provisioning refused - "
+                        f"the election is in phase {_phase}, not "
+                        "Setup. No funds were moved.", status="warn")
+            return False, (f"Provisioning refused for voter "
+                           f"{voter_id}: the election is no longer "
+                           "in its Setup phase, so new voters cannot "
+                           "be funded or registered. No funds were "
+                           "moved.")
+
+    # --- Reuse / repair an existing wallet ---
     address = None
     key_hex = None
     need_funding = True
-    row = voting_db.get_wallet(voter_id)
+    fund_amount = FUNDING_WEI
     if row:
         status = row["status"]
         addr   = row["address"]
-        if status == "registered":
-            # Audit-3 fix 3: verify the on-chain halqas still match
-            # the voter's current NADRA halqas before calling this
-            # wallet ready (a correction used to strand the voter).
-            return _resync_registered_wallet(svc, election, voter_id,
-                                             addr)
-        if status == "pending":
-            sec_log.log("Blockchain", "wallet_provision_skipped",
-                        f"Voter {voter_id}: wallet {addr} is still pending. "
-                        "Retry after it completes.", status="warn")
-            return False, (f"Wallet for voter {voter_id} is still pending. "
-                           "Retry after it completes.")
-        if status == "funding_failed":
-            sec_log.log("Blockchain", "wallet_retry",
-                        f"Voter {voter_id}: previous wallet attempt failed. "
-                        "Deleting and retrying.", status="warn")
-            voting_db.delete_wallet(voter_id)
-        elif status in ("funded", "registration_failed"):
+        if status in ("funded", "registration_failed"):
             # Keep the funded wallet (its ETH is still there); only
             # the registration step remains.
             address = addr
             key_hex = get_voter_key(addr)
             need_funding = False
+        elif status in ("pending", "funding_failed"):
+            # Audit-5 fixes 10/11: repair THIS wallet. It used to be
+            # skipped forever ('pending') or deleted and recreated
+            # ('funding_failed') - the delete stranded any funding
+            # that had landed after a receipt timeout.
+            try:
+                key_hex = get_voter_key(addr)
+            except Exception:
+                key_hex = None
+            try:
+                bal_now = svc.w3.eth.get_balance(addr)
+            except Exception:
+                bal_now = 0
+            if key_hex is None:
+                if bal_now > 0:
+                    sec_log.log(
+                        "Blockchain", "wallet_repair_blocked",
+                        f"Voter {voter_id}: wallet {addr} holds "
+                        "funds on-chain but its private key is "
+                        "missing from the key store; automatic "
+                        "repair is impossible.", status="error")
+                    return False, (
+                        f"Wallet for voter {voter_id} holds funds "
+                        "but its private key is missing from the "
+                        "key store, so it cannot be repaired "
+                        "automatically. Restore the key store "
+                        "(data/voter_keys.enc) backup.")
+                # Never funded and no key: nothing exists to strand,
+                # so starting over is safe.
+                voting_db.delete_wallet(voter_id)
+                sec_log.log(
+                    "Blockchain", "wallet_retry",
+                    f"Voter {voter_id}: an unfunded wallet with no "
+                    "stored key was discarded and will be "
+                    "recreated.", status="warn")
+            elif bal_now >= FUNDING_WEI:
+                address = addr
+                need_funding = False
+                voting_db.set_wallet_status(voter_id, "funded")
+                sec_log.log(
+                    "Blockchain", "wallet_funding_confirmed",
+                    f"Voter {voter_id}: wallet {addr} already "
+                    "holds its funding on-chain; continuing to "
+                    "registration.", status="ok")
+            else:
+                address = addr
+                fund_amount = FUNDING_WEI - bal_now
+                sec_log.log(
+                    "Blockchain", "wallet_topup",
+                    f"Voter {voter_id}: wallet {addr} holds "
+                    f"{bal_now} wei on-chain; only the shortfall "
+                    "will be sent.", status="warn")
 
-    if need_funding:
+    if need_funding and address is None:
         # --- Create a fresh wallet ---
         account = svc.w3.eth.account.create()
         address = account.address
@@ -369,7 +496,7 @@ def provision_wallet(svc, election, voter_id: int) -> tuple:
                         status="error", tx_hash="")
             return False, f"Cannot read admin wallet balance: {exc}"
 
-        need = FUNDING_WEI
+        need = fund_amount
         if bal < need:
             voting_db.set_wallet_status(voter_id, "funding_failed", "")
             short = svc.w3.from_wei(need - bal, "ether")
@@ -385,7 +512,8 @@ def provision_wallet(svc, election, voter_id: int) -> tuple:
                 f"wallet funding. Shortfall {short:.4f} ETH. "
                 f"Top up at https://sepolia-faucet.pk910.de/")
 
-        # --- Send the funding transfer ---
+        # --- Send the funding transfer (full amount, or only the
+        # shortfall when repairing an existing wallet) ---
         fund_tx = ""
         try:
             fund_tx = svc.send_value(owner.address, address, need, owner_key)
@@ -393,16 +521,20 @@ def provision_wallet(svc, election, voter_id: int) -> tuple:
             if getattr(receipt, "status", 1) != 1:
                 raise RuntimeError(
                     f"Funding transaction reverted on chain (tx {fund_tx})")
-            if _balance_eventually(svc, address) <= 0:
+            if _balance_eventually(svc, address) < FUNDING_WEI:
                 raise RuntimeError(
                     "Funding transfer mined but the voter wallet balance "
-                    "is still 0.")
+                    "is still below the required funding amount.")
             voting_db.set_wallet_status(voter_id, "funded", funding_tx_hash=fund_tx)
             sec_log.log("Blockchain", "wallet_funded",
                         f"Voter {voter_id}: wallet {address} funded "
-                        f"({svc.w3.from_wei(need,'ether'):.4f} ETH).",
+                        f"({svc.w3.from_wei(need,'ether'):.4f} ETH sent).",
                         status="ok", tx_hash=fund_tx)
         except Exception as exc:
+            # Audit-5 fix 11: the wallet row and address are KEPT
+            # (status funding_failed) - the next Provision run checks
+            # the same wallet's on-chain balance and tops up only
+            # the shortfall instead of creating a new wallet.
             voting_db.set_wallet_status(voter_id, "funding_failed", "")
             sec_log.log("Blockchain", "wallet_funding_failed",
                         f"Voter {voter_id}: funding transfer to {address} failed: {exc}",

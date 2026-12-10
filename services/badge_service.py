@@ -65,7 +65,12 @@ def make_badge(voter_name, election_title, ballot_type, date_str):
 
     d.text((W // 2, 345), "I VOTED", font=_font(74), fill=TEAL,
            anchor="mm")
-    d.text((W // 2, 415), str(voter_name or "Voter"), font=_font(44),
+    # Audit-5 hygiene: cap the name so a long voter name cannot
+    # overflow the badge (the title below is already capped).
+    badge_name = str(voter_name or "Voter")
+    if len(badge_name) > 30:
+        badge_name = badge_name[:27] + "..."
+    d.text((W // 2, 415), badge_name, font=_font(44),
            fill=DARK, anchor="mm")
 
     title = str(election_title or "")

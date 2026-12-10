@@ -276,8 +276,22 @@ def gui_tests():
         face_service.verify_against_nadra_photo = (
             lambda path, data: (True, "match:distance=0.1000"))
         login = nd.NadraLogin()
-        with _MsgBox(nd.messagebox):
-            login._face_button()
+        # Enrolment also prompts for a recovery code through
+        # simpledialog.askstring (audit-4 fix 3) - a real modal
+        # prompt would block this suite forever, so stub it the
+        # same way the audit-4 suite does.
+        class _FakeDialog:
+            @staticmethod
+            def askstring(*_a, **_kw):
+                return "12345678"
+
+        orig_dialog = nd.simpledialog
+        nd.simpledialog = _FakeDialog
+        try:
+            with _MsgBox(nd.messagebox):
+                login._face_button()
+        finally:
+            nd.simpledialog = orig_dialog
         check("enrollment stores the officer photo",
               nadra_db.officer_photo_abspath() is not None)
         check("enrollment verifies the face and opens the app",
@@ -365,12 +379,14 @@ def gui_tests():
                     for b in w.winfo_children():
                         for c in b.winfo_children():
                             if (c.winfo_class() == "Button"
-                                    and c.cget("text") == "Photo lein"):
+                                    and c.cget("text")
+                                    in ("Capture Photo", "Photo lein")):
                                 c.invoke()
                                 return
                     for c in w.winfo_children():
                         if (c.winfo_class() == "Button"
-                                and c.cget("text") == "Photo lein"):
+                                and c.cget("text")
+                                in ("Capture Photo", "Photo lein")):
                             c.invoke()
                             return
 

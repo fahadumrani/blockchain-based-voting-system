@@ -167,6 +167,26 @@ def run_tests():
           ok_f and flaky_state["failed"]
           and contract.functions.isRegistered(w3rd["address"]).call())
 
+    # Low admin balance stops provisioning BEFORE any transfer.
+    # This scenario runs while the election is still in Setup:
+    # since the audit-5 phase guard, provisioning outside Setup is
+    # refused before the balance is ever checked. v4's halqa has
+    # no candidates, so the unregistered v4 cannot block Start.
+    from eth_account import Account
+    voting_db.create_voter(_h("444"), "NA-102")
+    v4 = voting_db.get_voter_by_cnic_hash(_h("444"))
+    os.environ["VOTING_ADMIN_KEY"] = Account.create().key.hex()
+    try:
+        ok_l, res_l = wallet_service.provision_wallet(svc, election, v4["id"])
+    finally:
+        os.environ["VOTING_ADMIN_KEY"] = "0x" + "00" * 31 + "01"
+    check("low admin balance stops provisioning", not ok_l)
+    check("wallet marked funding_failed",
+          voting_db.get_wallet(v4["id"])["status"] == "funding_failed")
+    events = [r["event"] for r in voting_db.get_security_log(200)]
+    check("low-balance stop is written to Security & Log",
+          "wallet_balance_too_low" in events)
+
     # Start Voting now refuses while any eligible voter is
     # unregistered (audit fix), so provision v2 first.
     ok_p2, _res_p2 = wallet_service.provision_wallet(svc, election,
@@ -193,21 +213,6 @@ def run_tests():
     check("commitment recorded on-chain",
           contract.functions.hasCommitted(
               election["onchain_id"], w["address"], 0).call())
-
-    from eth_account import Account
-    voting_db.create_voter(_h("444"), "NA-101")
-    v4 = voting_db.get_voter_by_cnic_hash(_h("444"))
-    os.environ["VOTING_ADMIN_KEY"] = Account.create().key.hex()
-    try:
-        ok_l, res_l = wallet_service.provision_wallet(svc, election, v4["id"])
-    finally:
-        os.environ["VOTING_ADMIN_KEY"] = "0x" + "00" * 31 + "01"
-    check("low admin balance stops provisioning", not ok_l)
-    check("wallet marked funding_failed",
-          voting_db.get_wallet(v4["id"])["status"] == "funding_failed")
-    events = [r["event"] for r in voting_db.get_security_log(200)]
-    check("low-balance stop is written to Security & Log",
-          "wallet_balance_too_low" in events)
 
     # Missing admin key + a real RPC (which returns no accounts) must
     # produce a plain ".env" explanation, never "list index out of range".

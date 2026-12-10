@@ -109,16 +109,16 @@ def run_tests():
     cols = [r[1] for r in nadra_db.get_connection().execute(
         "PRAGMA table_info(citizens)")]
     check("citizens table has photo_path column", "photo_path" in cols)
-    _attach_dummy_photo("54401-1111111-1")   # adult, NA-262 (has photo)
-    _attach_dummy_photo("54401-3333333-3")   # adult, NA-262 (has photo)
-    cit = nadra_db.get_citizen("54401-1111111-1")
+    _attach_dummy_photo("35202-0000011-1")   # adult, NA-254 (has photo)
+    _attach_dummy_photo("35202-0000020-3")   # adult, NA-254 (has photo)
+    cit = nadra_db.get_citizen("35202-0000011-1")
     check("photo_path recorded on the citizen", bool(cit["photo_path"]))
     check("photo file copied into data/nadra_photos",
           os.path.isfile(nadra_db.photo_abspath(cit["photo_path"])))
 
     print("== Voter record not yet synced ==")
     r = client.post("/login", data={"csrf_token": _csrf(client), 
-        "cnic": "54401-3333333-3",
+        "cnic": "35202-0000020-3",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("login blocked before NADRA sync",
           r.status_code == 200 and b"has not been prepared yet" in r.data)
@@ -130,22 +130,28 @@ def run_tests():
 
     print("== Unknown CNIC ==")
     r = client.post("/login", data={"csrf_token": _csrf(client), 
-        "cnic": "99999-9999999-9",
+        "cnic": "35202-0000044-9",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("unknown CNIC gets the NADRA-office message",
           b"was not found in the NADRA record" in r.data)
     check("unknown CNIC logged", "invalid_cnic" in _log_events())
 
+    # The underage citizen is created by this suite itself: the
+    # init_db demo seed no longer ships an underage citizen
+    # (audit-5 hygiene), so the scenario provides its own.
+    nadra_db.add_citizen("35202-0000031-1", "Ahmed Jan",
+                         "2012-06-20", "0300-0000028", "NA-262", "")
+
     print("== Under-18 citizen ==")
     r = client.post("/login", data={"csrf_token": _csrf(client), 
-        "cnic": "54401-8989898-1",
+        "cnic": "35202-0000031-1",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("under-18 blocked as ineligible", b"Ineligible" in r.data)
     check("under-18 logged", "underage" in _log_events())
 
     print("== Citizen without a NADRA photo ==")
     r = client.post("/login", data={"csrf_token": _csrf(client), 
-        "cnic": "54401-2222222-2",
+        "cnic": "35202-0000016-2",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("no-photo citizen gets the NADRA-office message",
           b"No photograph is available" in r.data)
@@ -155,7 +161,7 @@ def run_tests():
     print("== No face in the live photo ==")
     STUB["result"] = (False, "no_face:live")
     r = client.post("/login", data={"csrf_token": _csrf(client), 
-        "cnic": "54401-1111111-1",
+        "cnic": "35202-0000011-1",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("no-face live photo gets the friendly chehra message",
           b"No face could be detected in the live" in r.data)
@@ -165,7 +171,7 @@ def run_tests():
     print("== Face does not match ==")
     STUB["result"] = (False, "no_match:distance=0.9000")
     r = client.post("/login", data={"csrf_token": _csrf(client), 
-        "cnic": "54401-1111111-1",
+        "cnic": "35202-0000011-1",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("no-match denied with the match message",
           b"did not match" in r.data)
@@ -176,7 +182,7 @@ def run_tests():
     print("== Live photo too dark ==")
     STUB["result"] = (False, "too_dark:brightness=12")
     r = client.post("/login", data={"csrf_token": _csrf(client), 
-        "cnic": "54401-1111111-1",
+        "cnic": "35202-0000011-1",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("too-dark live photo gets the roshni message",
           b"The photograph is too dark" in r.data)
@@ -188,14 +194,14 @@ def run_tests():
     print("== Face matches -> session -> ballot page ==")
     STUB["result"] = (True, "match:distance=0.1234")
     r = client.post("/login", data={"csrf_token": _csrf(client), 
-        "cnic": "54401-1111111-1",
+        "cnic": "35202-0000011-1",
         "live_photo_data": "data:image/jpeg;base64,/9j/2Q=="})
     check("match redirects to ballots", r.status_code == 302)
     check("ballot page reachable with the session",
           client.get("/ballots").status_code == 200)
     check("engine was given the NADRA photo path",
           STUB["seen_paths"] and
-          STUB["seen_paths"][-1].endswith("54401-1111111-1.jpg"))
+          STUB["seen_paths"][-1].endswith("35202-0000011-1.jpg"))
 
     print(f"\nAll {len(PASSED)} face-login checks passed.")
 

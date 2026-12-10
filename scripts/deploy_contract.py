@@ -22,6 +22,46 @@ The script will:
 After deployment, copy the contract address into the Admin app's
 "Deploy Contract" field when creating a Sepolia election.
 """
+# --- Automatic library installation -------------------------------------
+# If a required library is missing, it is installed with pip and the
+# application restarts itself once, so this file can be run directly
+# on a fresh computer. Python itself must be installed beforehand.
+def _ensure_libraries(required):
+    import importlib.util
+    import os
+    import subprocess
+    import sys
+
+    missing = [pkg for module, pkg in required
+               if importlib.util.find_spec(module) is None]
+    if not missing:
+        return
+    if os.environ.get("_VOTING_LIBS_OK") == "1":
+        print("The following required libraries are still missing: "
+              + ", ".join(missing))
+        print("Please install them manually:")
+        print("    python -m pip install " + " ".join(missing))
+        raise SystemExit(1)
+    print("Installing the required libraries: " + ", ".join(missing))
+    print("This one-time download may take several minutes...")
+    try:
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", *missing])
+    except Exception:
+        print("The automatic installation failed. Please check the")
+        print("internet connection and install manually:")
+        print("    python -m pip install " + " ".join(missing))
+        raise SystemExit(1)
+    os.environ["_VOTING_LIBS_OK"] = "1"
+    raise SystemExit(subprocess.call([sys.executable] + sys.argv))
+
+
+if __name__ == "__main__":
+    _ensure_libraries([
+        ("web3", "web3"),
+        ("solcx", "py-solc-x"),
+        ("cryptography", "cryptography")
+    ])
 import json
 import os
 import sys

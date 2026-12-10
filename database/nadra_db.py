@@ -35,6 +35,7 @@ def get_connection() -> sqlite3.Connection:
 def init_db() -> None:
     """Create tables if missing. Safe to run repeatedly."""
     with get_connection() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
     ensure_photo_column()
     ensure_provincial_column()
@@ -440,7 +441,7 @@ def normalize_cnic(raw) -> str | None:
     """The one canonical CNIC form: 13 digits hyphenated 5-7-1.
 
     Hyphens or no hyphens (or spaces) in the input make NO difference
-    - "5440155555555" and "54401-5555555-5" are the same citizen
+    - "3520200000235" and "35202-0000023-5" are the same citizen
     everywhere in this project (the owner's rule, 2026-10-31).
     Returns None when the input is not exactly 13 digits.
     """
@@ -479,50 +480,130 @@ def hash_cnic(cnic: str) -> str:
                      hashlib.sha256).hexdigest()
 
 
-def _remove_voter_rows(cnic_hash: str) -> None:
-    """Remove the orphaned voter account (and its wallet / pending
-    reveal rows) from voting.db when a citizen leaves NADRA (L6)."""
+def _log_voting_side_failure(action: str, detail: str) -> None:
+    """Record a voting.db side-effect failure in the Security & Log.
+    Best-effort only: the caller still surfaces the warning."""
+    try:
+        from database import voting_db
+        voting_db.log_security(
+            "NADRA", "voter_record_sync_failed",
+            f"{action}: {detail}", status="error")
+    except Exception:
+        pass
+
+
+def _migrate_voter_identity(old_hash: str, new_hash: str = None,
+                            retire: bool = False) -> str:
+    """Keep voting.db consistent with a NADRA CNIC change / removal
+    WITHOUT destroying anything (audit-5 fix 5).
+
+    The old behaviour deleted the voter row, its wallet and its
+    pending_reveals - wiping an in-flight vote and stranding funds.
+    Now:
+      * CNIC change -> the voter row is RE-KEYED to the new CNIC
+        hash; wallet, pending reveals and history move with it.
+      * Citizen removed -> the voter row is marked retired=1; the
+        wallet and pending reveals are preserved for audit/reveal.
+    Returns "" on success, or a plain warning string on failure
+    (failures are also written to the Security & Log, never
+    swallowed)."""
     import sqlite3 as _sqlite3
     try:
         vconn = _sqlite3.connect(config.VOTING_DB_PATH)
         try:
+            cols = [r[1] for r in
+                    vconn.execute("PRAGMA table_info(voters)")]
+            if cols and "retired" not in cols:
+                vconn.execute("ALTER TABLE voters ADD COLUMN"
+                              " retired INTEGER DEFAULT 0")
             row = vconn.execute(
                 "SELECT id FROM voters WHERE cnic_hash=?",
-                (cnic_hash,)).fetchone()
-            if row:
-                vconn.execute("DELETE FROM pending_reveals"
-                              " WHERE voter_id=?", (row[0],))
-                vconn.execute("DELETE FROM wallets WHERE voter_id=?",
-                              (row[0],))
-                vconn.execute("DELETE FROM voters WHERE id=?",
-                              (row[0],))
+                (old_hash,)).fetchone()
+            if row is None:
+                vconn.commit()
+                return ""
+            if retire:
+                vconn.execute(
+                    "UPDATE voters SET retired=1 WHERE id=?",
+                    (row[0],))
+            elif new_hash and new_hash != old_hash:
+                clash = vconn.execute(
+                    "SELECT id FROM voters WHERE cnic_hash=?",
+                    (new_hash,)).fetchone()
+                if clash is not None:
+                    # A row for the new CNIC already exists (created
+                    # by an earlier sync): keep it live and retire
+                    # the old-keyed duplicate instead of violating
+                    # the UNIQUE constraint.
+                    vconn.execute(
+                        "UPDATE voters SET retired=1 WHERE id=?",
+                        (row[0],))
+                else:
+                    vconn.execute(
+                        "UPDATE voters SET cnic_hash=? WHERE id=?",
+                        (new_hash, row[0]))
             vconn.commit()
         finally:
             vconn.close()
-    except Exception:
-        pass  # voting.db may not exist yet; nothing to clean
+        return ""
+    except Exception as exc:
+        detail = (f"voting.db voter record could not be updated "
+                  f"({exc.__class__.__name__}: {exc})")
+        _log_voting_side_failure("NADRA record change", detail)
+        return detail
+
+
+def _normalize_national_field(value):
+    """Storage form of the national-constituency field: 'NA-254'
+    for a national halqa, or the upper-cased provincial code for
+    the legacy single-halqa pattern (see _validate); None when the
+    value is neither (e.g. 'Lahore')."""
+    nat = config.normalize_national_constituency(value)
+    if nat is not None:
+        return nat
+    if config.is_provincial_constituency(value):
+        return (value or "").strip().upper()
+    return None
+
+
+def _normalize_dob(dob: str) -> str:
+    """Zero-padded YYYY-MM-DD storage form of a validated DOB
+    (audit-5 fix 45): '2000-1-5' is stored as '2000-01-05'."""
+    import datetime as _dt
+    year, month, day = (int(p) for p in (dob or "").split("-"))
+    return _dt.date(year, month, day).isoformat()
 
 
 def _validate(cnic: str, full_name: str, dob: str, mobile: str,
               constituency: str, provincial: str = "") -> str | None:
     if normalize_cnic(cnic) is None:
         return ("The CNIC must contain exactly 13 digits (format: "
-                "42101-1234567-1). Hyphens are optional.")
+                "35202-0000005-1). Hyphens are optional.")
     if not full_name.strip():
         return "Full name is required."
-    if not constituency.strip():
-        return "The national constituency is required."
+    # Audit-5 fix 17: strict halqa formats, one shared implementation
+    # (config.normalize_*): 'Lahore' is rejected, 'na-254' is
+    # accepted and stored normalised as 'NA-254'. A well-formed
+    # PROVINCIAL code is also accepted in this field: the legacy
+    # single-halqa pattern (a citizen recorded with only a
+    # provincial halqa, e.g. 'PB-24') is supported across the whole
+    # system (halqa_for_ballot / ballot_eligibility fallbacks).
+    if _normalize_national_field(constituency) is None:
+        return ("The national constituency must be in the format "
+                "NA-254.")
     try:
         import datetime as _dt
         year, month, day = (int(p) for p in dob.split("-"))
-        _dt.date(year, month, day)  # rejects 31 Feb and other
-        # impossible calendar dates, not just out-of-range numbers
+        parsed = _dt.date(year, month, day)  # rejects 31 Feb and
+        # other impossible calendar dates, not just out-of-range
+        # numbers (audit-5 fix 45)
         if not (1900 <= year <= 2100):
             return "Date of birth must be a valid date (YYYY-MM-DD)."
+        if parsed > _dt.date.today():
+            return ("Date of birth cannot be in the future.")
     except (ValueError, OverflowError):
         return "Date of birth must be in YYYY-MM-DD format."
-    prov = (provincial or "").strip().upper()
-    if prov and not prov.startswith(("PA-", "PB-", "PS-", "PK-")):
+    if config.normalize_provincial_constituency(provincial) is None:
         return ("The provincial constituency is invalid. Please "
                 "enter a value in the format PB-13, or leave the "
                 "field empty.")
@@ -545,9 +626,12 @@ def add_citizen(cnic: str, full_name: str, dob: str, mobile: str,
                 "INSERT INTO citizens (cnic, full_name, date_of_birth,"
                 " mobile_number, constituency, provincial_constituency)"
                 " VALUES (?,?,?,?,?,?)",
-                (normalize_cnic(cnic), full_name.strip(), dob.strip(),
-                 normalize_mobile(mobile), constituency.strip(),
-                 (provincial_constituency or "").strip().upper()),
+                (normalize_cnic(cnic), full_name.strip(),
+                 _normalize_dob(dob),
+                 normalize_mobile(mobile),
+                 _normalize_national_field(constituency),
+                 config.normalize_provincial_constituency(
+                     provincial_constituency) or ""),
             )
         return True, "Citizen record added successfully."
     except sqlite3.IntegrityError:
@@ -574,13 +658,19 @@ def get_citizen(cnic: str):
 def get_all_citizens(search: str = "") -> list:
     with get_connection() as conn:
         if search.strip():
-            like = f"%{search.strip()}%"
+            # Escape LIKE wildcards in the search text itself, so a
+            # search for '%' or '_' cannot match every row
+            # (audit-5 hygiene).
+            esc = (search.strip().replace("\\", "\\\\")
+                   .replace("%", "\\%").replace("_", "\\_"))
+            like = f"%{esc}%"
             digits = "".join(ch for ch in search if ch.isdigit())
             digit_like = f"%{digits}%" if len(digits) >= 3 else like
             return conn.execute(
-                "SELECT * FROM citizens WHERE cnic LIKE ?"
-                " OR REPLACE(cnic, '-', '') LIKE ? OR full_name LIKE ?"
-                " OR constituency LIKE ? ORDER BY id",
+                "SELECT * FROM citizens WHERE cnic LIKE ? ESCAPE '\\'"
+                " OR REPLACE(cnic, '-', '') LIKE ? ESCAPE '\\'"
+                " OR full_name LIKE ? ESCAPE '\\'"
+                " OR constituency LIKE ? ESCAPE '\\' ORDER BY id",
                 (like, digit_like, like, like)
             ).fetchall()
         return conn.execute(
@@ -608,21 +698,25 @@ def update_citizen(citizen_id: int, cnic: str, full_name: str, dob: str,
                 "UPDATE citizens SET cnic=?, full_name=?, date_of_birth=?,"
                 " mobile_number=?, constituency=?,"
                 " provincial_constituency=? WHERE id=?",
-                (normalize_cnic(cnic), full_name.strip(), dob.strip(),
-                 normalize_mobile(mobile), constituency.strip(),
-                 (provincial_constituency or "").strip().upper(),
+                (normalize_cnic(cnic), full_name.strip(),
+                 _normalize_dob(dob),
+                 normalize_mobile(mobile),
+                 _normalize_national_field(constituency),
+                 config.normalize_provincial_constituency(
+                     provincial_constituency) or "",
                  citizen_id),
             )
             if cur.rowcount == 0:
                 return False, "Record not found."
-        # L6: if the CNIC changed, the photo file is named after the
-        # CNIC - rename it to the new CNIC, and drop the voter account
-        # keyed by the OLD CNIC hash (the next NADRA sync recreates it
-        # under the new CNIC).
+        # If the CNIC changed, the photo file is named after the
+        # CNIC - rename it to the new CNIC - and the voter account is
+        # RE-KEYED to the new CNIC hash (audit-5 fix 5): wallet,
+        # pending reveals and history are preserved, never deleted.
         if old is not None:
             new_canonical = normalize_cnic(cnic)
             if old["cnic"] != new_canonical:
-                _remove_voter_rows(hash_cnic(old["cnic"]))
+                warn = _migrate_voter_identity(
+                    hash_cnic(old["cnic"]), hash_cnic(new_canonical))
                 old_photo = old["photo_path"] or ""
                 if old_photo:
                     src = photo_abspath(old_photo)
@@ -635,6 +729,9 @@ def update_citizen(citizen_id: int, cnic: str, full_name: str, dob: str,
                         set_citizen_photo(citizen_id, new_name)
                     except OSError:
                         pass
+                if warn:
+                    return True, ("Citizen record updated. Warning: "
+                                  + warn)
         return True, "Citizen record updated."
     except sqlite3.IntegrityError:
         return False, "Another citizen is already registered with this CNIC."
@@ -657,7 +754,11 @@ def delete_citizen(citizen_id: int) -> tuple:
     if not deleted:
         return False, "Record not found."
     if old is not None:
-        _remove_voter_rows(hash_cnic(old["cnic"]))
+        # Audit-5 fix 5: the voter row is marked retired, NOT
+        # deleted - its wallet and any pending reveal survive so a
+        # committed vote can still be revealed and audited.
+        warn = _migrate_voter_identity(hash_cnic(old["cnic"]),
+                                       retire=True)
         if old["photo_path"]:
             try:
                 path = photo_abspath(old["photo_path"])
@@ -665,4 +766,6 @@ def delete_citizen(citizen_id: int) -> tuple:
                     os.remove(path)
             except OSError:
                 pass
+        if warn:
+            return True, ("Citizen record deleted. Warning: " + warn)
     return True, "Citizen record deleted."

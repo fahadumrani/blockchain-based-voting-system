@@ -44,22 +44,22 @@ def main():
     voting_db.init_db()
 
     # --- NADRA stores BOTH halqas ---
-    ok, _ = nadra_db.add_citizen("54401-6123456-1", "Ghulam Mustafa",
-                                 "1988-02-14", "0316-2541111", "NA-254",
+    ok, _ = nadra_db.add_citizen("35202-0000024-1", "Ghulam Mustafa",
+                                 "1988-02-14", "0300-0000029", "NA-254",
                                  "PB-13")
     check("citizen with subai halqa saved", ok)
-    row = nadra_db.get_citizen("54401-6123456-1")
+    row = nadra_db.get_citizen("35202-0000024-1")
     check("both halqas read back (NA-254 + PB-13)",
           row["constituency"] == "NA-254"
           and row["provincial_constituency"] == "PB-13")
-    ok, msg = nadra_db.add_citizen("54401-6999999-9", "Bad Halqa",
-                                   "1990-01-01", "0316-9999999", "NA-254",
+    ok, msg = nadra_db.add_citizen("35202-0000029-9", "Bad Halqa",
+                                   "1990-01-01", "0300-0000030", "NA-254",
                                    "XX-9")
     check("invalid provincial constituency rejected",
           not ok and "provincial constituency is invalid" in msg)
-    ok, _ = nadra_db.add_citizen("54401-6234567-2", "Sakina Bibi",
-                                 "1996-11-02", "0317-2542222", "NA-254")
-    row2 = nadra_db.get_citizen("54401-6234567-2")
+    ok, _ = nadra_db.add_citizen("35202-0000025-2", "Sakina Bibi",
+                                 "1996-11-02", "0300-0000031", "NA-254")
+    row2 = nadra_db.get_citizen("35202-0000025-2")
     check("subai halqa optional (khali chalega)",
           ok and row2["provincial_constituency"] == "")
 
@@ -78,29 +78,29 @@ def main():
     # --- sync carries both halqas; re-sync refreshes ---
     created, _, _ = vs.sync_voters_from_nadra()
     voter = voting_db.get_voter_by_cnic_hash(
-        nadra_db.hash_cnic("54401-6123456-1"))
+        nadra_db.hash_cnic("35202-0000024-1"))
     check("sync created the dual voter", created >= 1 and voter is not None)
     check("voter row carries both halqas",
           voter["constituency"] == "NA-254"
           and voter["provincial_constituency"] == "PB-13")
-    nadra_db.update_citizen(row["id"], "54401-6123456-1", "Ghulam Mustafa",
-                            "1988-02-14", "0316-2541111", "NA-254", "PB-14")
+    nadra_db.update_citizen(row["id"], "35202-0000024-1", "Ghulam Mustafa",
+                            "1988-02-14", "0300-0000029", "NA-254", "PB-14")
     vs.sync_voters_from_nadra()
     voter = voting_db.get_voter_by_cnic_hash(
-        nadra_db.hash_cnic("54401-6123456-1"))
+        nadra_db.hash_cnic("35202-0000024-1"))
     check("re-sync refreshes an existing voter's subai halqa",
           voter["provincial_constituency"] == "PB-14")
-    nadra_db.update_citizen(row["id"], "54401-6123456-1", "Ghulam Mustafa",
-                            "1988-02-14", "0316-2541111", "NA-254", "PB-13")
+    nadra_db.update_citizen(row["id"], "35202-0000024-1", "Ghulam Mustafa",
+                            "1988-02-14", "0300-0000029", "NA-254", "PB-13")
     vs.sync_voters_from_nadra()
     voter = voting_db.get_voter_by_cnic_hash(
-        nadra_db.hash_cnic("54401-6123456-1"))
+        nadra_db.hash_cnic("35202-0000024-1"))
 
     # --- on-chain eligibility from the voter row ---
     check("dual voter eligible for BOTH ballots",
           wallet_service.ballot_eligibility(voter) == (True, True))
     sakina = voting_db.get_voter_by_cnic_hash(
-        nadra_db.hash_cnic("54401-6234567-2"))
+        nadra_db.hash_cnic("35202-0000025-2"))
     check("NA-only voter: NA yes, PA no",
           wallet_service.ballot_eligibility(sakina) == (True, False))
 

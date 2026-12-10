@@ -14,7 +14,7 @@ REM  After deploying, paste the printed contract address into the
 REM  Admin app's Blockchain tab (Contract Addr + Onchain ID) and
 REM  create the Sepolia election from the Elections tab.
 REM ============================================================
-title Blockchain Voting Prototype V2 - Contract Deployment
+title Blockchain-Based Voting System - Contract Deployment
 cd /d "%~dp0"
 echo ============================================
 echo  Compiling and deploying VotingContract

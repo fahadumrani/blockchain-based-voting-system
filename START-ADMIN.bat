@@ -7,7 +7,7 @@ REM    VOTING_KEY       (encryption key for voter wallet secrets)
 REM  Copy .env.example to .env and fill it in. Elections are
 REM  Sepolia-only - the .env file is required.
 REM ============================================================
-title Blockchain Voting Prototype V2 - Admin Desktop App
+title Blockchain-Based Voting System - Admin Desktop App
 cd /d "%~dp0"
 echo Starting the Election Commission Admin desktop application (V2)...
 python -m database.init_db

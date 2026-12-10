@@ -14,7 +14,7 @@
       {% if session.get('voter_id') %}
         <a href="{{ url_for('ballots') }}">My Ballots</a>
         <a href="{{ url_for('results') }}">Results</a>
-        <a href="{{ url_for('logout') }}">Logout ({{ session.get('constituency') }})</a>
+        <form method="post" action="{{ url_for('logout') }}" style="display:inline"><button type="submit" style="background:none;border:none;padding:0;font:inherit;color:inherit;cursor:pointer;text-decoration:underline">Logout ({{ session.get('constituency') }})</button></form>
       {% else %}
         <a href="{{ url_for('login') }}">Login</a>
         <a href="{{ url_for('results') }}">Results</a>
@@ -30,7 +30,7 @@
     {% block content %}{% endblock %}
   </main>
   <footer class="footer">
-    <p>This system is an educational prototype and is not intended for use in a production election.</p>
+    <p>This is a final-year project system running on the Ethereum Sepolia test network. It is not intended for use in a production election.</p>
   </footer>
   <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 </body>

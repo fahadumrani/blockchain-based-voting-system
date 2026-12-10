@@ -1,6 +1,9 @@
 flask>=3.0
 web3>=7.0
+# eth-tester backend used by the test suites (EthereumTesterProvider)
+web3[tester]>=7.0
 py-solc-x>=2.0
+numpy>=1.26
 cryptography>=42.0
 # Face verification (CNIC + face login for the website and both
 # desktop apps): DeepFace pulls in its own model stack.

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-/// @title Blockchain-Based Voting Prototype (Sepolia) - commit-reveal voting.
-/// @notice Educational prototype for a college exhibition. Commit-reveal hides
+/// @title Blockchain-Based Voting System (Sepolia) - commit-reveal voting.
+/// @notice Final-year project system. Commit-reveal hides
 ///         the selection only during the voting phase. After reveal, the
 ///         selection and wallet are public on the chain. This is NOT a
 ///         production-grade election system. Review carefully before any real
@@ -53,6 +53,12 @@ contract VotingContract {
     mapping(address => mapping(uint8 => string)) public voterConstituency;
     // voter => keyed (HMAC) CNIC hash recorded at registration
     mapping(address => bytes32) public voterCnicHash;
+    // NOTE: there is deliberately NO one-wallet-per-cnicHash binding.
+    // registerVoter is owner-only, and a citizen whose wallet is lost
+    // must be registerable under a replacement wallet with the same
+    // hash - a binding guard reverted exactly that flow (it broke
+    // tests/test_sepolia.py in the audit-5 battery), while adding no
+    // protection against outsiders, who cannot call this function.
 
     event ElectionCreated(uint256 indexed electionId, string title);
     event CandidateAdded(uint256 indexed electionId, uint256 indexed candidateId, string name);
@@ -63,14 +69,23 @@ contract VotingContract {
     event PhaseChanged(uint256 indexed electionId, Phase phase);
     event Commitment(uint256 indexed electionId, address indexed voter, uint8 ballot, bytes32 commitment);
     event Revealed(uint256 indexed electionId, address indexed voter, uint8 ballot, uint256 candidateId);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     modifier onlyOwner() { require(msg.sender == owner, "not owner"); _; }
 
     constructor() { owner = msg.sender; }
 
+    function transferOwnership(address newOwner) external onlyOwner {
+        require(newOwner != address(0), "zero address");
+        address previousOwner = owner;
+        owner = newOwner;
+        emit OwnershipTransferred(previousOwner, newOwner);
+    }
+
     // ---------------- Election lifecycle ----------------
     function createElection(uint256 electionId, string calldata title) external onlyOwner {
         require(!_elections[electionId].initialized, "election exists");
+        require(bytes(title).length > 0, "empty title");
         // New election allowed only after the previous one is Closed.
         if (lastElectionId != 0) {
             require(_elections[lastElectionId].phase == Phase.Closed,

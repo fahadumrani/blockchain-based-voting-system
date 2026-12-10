@@ -6,7 +6,51 @@ V2: Sepolia contract controls, voter wallet registration,
 Login: the administrator's face, verified against the NADRA
 officer photograph (read-only). NADRA records are never changed
 from this application. NO vote alteration."""
-import json, os, queue, sys, tempfile, threading, tkinter as tk
+# --- Automatic library installation -------------------------------------
+# If a required library is missing, it is installed with pip and the
+# application restarts itself once, so this file can be run directly
+# on a fresh computer. Python itself must be installed beforehand.
+def _ensure_libraries(required):
+    import importlib.util
+    import os
+    import subprocess
+    import sys
+
+    missing = [pkg for module, pkg in required
+               if importlib.util.find_spec(module) is None]
+    if not missing:
+        return
+    if os.environ.get("_VOTING_LIBS_OK") == "1":
+        print("The following required libraries are still missing: "
+              + ", ".join(missing))
+        print("Please install them manually:")
+        print("    python -m pip install " + " ".join(missing))
+        raise SystemExit(1)
+    print("Installing the required libraries: " + ", ".join(missing))
+    print("This one-time download may take several minutes...")
+    try:
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", *missing])
+    except Exception:
+        print("The automatic installation failed. Please check the")
+        print("internet connection and install manually:")
+        print("    python -m pip install " + " ".join(missing))
+        raise SystemExit(1)
+    os.environ["_VOTING_LIBS_OK"] = "1"
+    raise SystemExit(subprocess.call([sys.executable] + sys.argv))
+
+
+if __name__ == "__main__":
+    _ensure_libraries([
+        ("web3", "web3"),
+        ("solcx", "py-solc-x"),
+        ("cv2", "opencv-python"),
+        ("PIL", "Pillow"),
+        ("deepface", "deepface"),
+        ("numpy", "numpy"),
+        ("cryptography", "cryptography")
+    ])
+import base64, json, os, queue, sys, tempfile, threading, tkinter as tk
 from tkinter import messagebox as msg, ttk
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
@@ -19,7 +63,7 @@ APP_BG="#eef2f7"; HEADER="#1e3a5f"; BTN_BG="#1e3a5f"; BTN_OK="#2e7d32"; BTN_WARN
 PNAMES=("Setup","Voting","Reveal","Closed")
 
 # Persistent admin config (contract address survives restarts).
-_ADMIN_CFG = "data/admin_config.json"
+_ADMIN_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "admin_config.json")
 
 def _load_admin_cfg():
     try:
@@ -30,7 +74,7 @@ def _load_admin_cfg():
 
 def _save_admin_cfg(data):
     import os as _os
-    _os.makedirs("data", exist_ok=True)
+    _os.makedirs(_os.path.dirname(_ADMIN_CFG), exist_ok=True)
     with open(_ADMIN_CFG, "w", encoding="utf-8") as fh:
         json.dump(data, fh)
 
@@ -296,7 +340,7 @@ class AdminLogin(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("Admin Login - Prototype E-Voting System")
+        self.title("Admin Login - Blockchain-Based Voting System")
         self.geometry("400x300")
         self.resizable(False, False)
         self.configure(bg=APP_BG)
@@ -425,7 +469,7 @@ class AdminLogin(tk.Tk):
 class AdminApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Admin Prototype - Election & Blockchain Management")
+        self.title("Admin - Election & Blockchain Management")
         self.geometry("1100x790")
         self.configure(bg=APP_BG)
         init_db.init_all()
@@ -533,7 +577,7 @@ class AdminApp(tk.Tk):
         try: self.after(50,self._chain_poll)
         except Exception: pass  # window already closed
     def _build_ui(self):
-        tk.Label(self,text="ADMIN Prototype: Election & Blockchain Management",font=("Segoe UI",14,"bold"),fg="white",bg=HEADER,pady=10).pack(fill="x")
+        tk.Label(self,text="Election Administration: Blockchain-Based Voting System",font=("Segoe UI",14,"bold"),fg="white",bg=HEADER,pady=10).pack(fill="x")
         self._build_guide()
         nb=ttk.Notebook(self); self.nb=nb; nb.pack(fill="both",expand=True,padx=8,pady=8)
         self.t_elec=ttk.Frame(nb); self.t_cand=ttk.Frame(nb); self.t_stat=ttk.Frame(nb)
@@ -832,14 +876,21 @@ class AdminApp(tk.Tk):
             self.elec_tree.insert("","end",values=(e["id"],e["title"],e["status"],e["ballot_type"],(config.normalize_mode(e["mode"]) or "local"),ca,tx_disp))
         elections=voting_db.get_elections()
         elist=[f"{e['id']} - {e['title']}" for e in elections]
+        # Preserve the admin's current selections across the refresh:
+        # capture them before the value lists are replaced.
+        _prev_c=self.c_election.get(); _prev_rv=self.rv_sel.get()
+        _prev_bc=self.bc_sel.get(); _prev_s=self.s_election.get()
         self.c_election["values"]=elist
         self.rv_sel["values"]=elist
         self.s_election["values"]=elist
-        self.bc_sel["values"]=[f"{e['id']} - {e['title']} [{(config.normalize_mode(e['mode']) or 'local')}]" for e in elections]
+        bc_list=[f"{e['id']} - {e['title']} [{(config.normalize_mode(e['mode']) or 'local')}]" for e in elections]
+        self.bc_sel["values"]=bc_list
         self._emap={f"{e['id']} - {e['title']}":e for e in elections}
         self._emap_bc={f"{e['id']} - {e['title']} [{(config.normalize_mode(e['mode']) or 'local')}]":e for e in elections}
         if elections:
-            self.c_election.current(0); self.rv_sel.current(0); self.bc_sel.current(0); self.s_election.current(0)
+            for _combo,_prev,_vals in ((self.c_election,_prev_c,elist),(self.rv_sel,_prev_rv,elist),(self.bc_sel,_prev_bc,bc_list),(self.s_election,_prev_s,elist)):
+                if _prev in _vals: _combo.set(_prev)
+                else: _combo.current(0)
         # Restore BC contract/onchain-id fields for the initially-selected Sepolia election.
         if hasattr(self, "_emap_bc"):
             key = self.bc_sel.get()
@@ -851,16 +902,21 @@ class AdminApp(tk.Tk):
         sel=self.elec_tree.selection()
         if not sel: return
         v=self.elec_tree.item(sel[0])["values"]
-        self.e_title.delete(0,"end"); self.e_title.insert(0,v[1])
-        self.e_ballot.set(v[3])
+        # Fill the form from the DB row fetched by id: treeview values
+        # coerce numeric-looking strings, so they are not trusted.
+        row=voting_db.get_election(int(v[0]))
+        if row is None: return
+        self.e_title.delete(0,"end"); self.e_title.insert(0,row["title"])
+        self.e_ballot.set(row["ballot_type"])
         # Show full create tx hash + Etherscan link for Sepolia elections.
-        tx=v[6] if len(v)>6 else ""
-        if v[4]=="sepolia" and tx:
+        tx=row["create_tx_hash"] or ""
+        _mode=config.normalize_mode(row["mode"]) or "local"
+        if _mode=="sepolia" and tx:
             url=f"https://sepolia.etherscan.io/tx/{tx}"
             self.elec_tx_lbl.config(
                 text=f"Create tx: {tx}   https://sepolia.etherscan.io/tx/{tx}",
                 fg="#1e7f3e")
-        elif v[4]=="sepolia":
+        elif _mode=="sepolia":
             self.elec_tx_lbl.config(text="Create tx: pending / not yet on-chain",fg="#b45309")
         else:
             self.elec_tx_lbl.config(text="",fg="#555")
@@ -977,14 +1033,17 @@ class AdminApp(tk.Tk):
         sel=self.c_tree.selection()
         if not sel: return
         v=self.c_tree.item(sel[0])["values"]
-        self.c_name.delete(0,"end"); self.c_name.insert(0,v[2])
-        self.c_party.delete(0,"end"); self.c_party.insert(0,v[3])
-        self.c_symbol.delete(0,"end"); self.c_symbol.insert(0,v[4])
-        self.c_const.delete(0,"end"); self.c_const.insert(0,v[5])
-        import os as _os
+        # Fill the form from the DB row fetched by id: treeview values
+        # coerce numeric-looking strings, so they are not trusted.
         with voting_db.get_connection() as conn:
-            _row=conn.execute("SELECT photo_path FROM candidates WHERE id=?", (v[0],)).fetchone()
-        _stored=(_row["photo_path"] or "") if _row else ""
+            row=conn.execute("SELECT name, party, symbol, constituency, photo_path, symbol_path FROM candidates WHERE id=?", (int(v[0]),)).fetchone()
+        if row is None: return
+        self.c_name.delete(0,"end"); self.c_name.insert(0,row["name"])
+        self.c_party.delete(0,"end"); self.c_party.insert(0,row["party"])
+        self.c_symbol.delete(0,"end"); self.c_symbol.insert(0,row["symbol"])
+        self.c_const.delete(0,"end"); self.c_const.insert(0,row["constituency"])
+        import os as _os
+        _stored=(row["photo_path"] or "")
         self.c_photo.delete(0,"end")
         if _stored:
             self.c_photo.insert(0,_stored)
@@ -992,9 +1051,7 @@ class AdminApp(tk.Tk):
         else:
             try: self.c_photo_preview.config(image="",text="No Photo")
             except Exception: pass
-        with voting_db.get_connection() as conn:
-            _srow=conn.execute("SELECT symbol_path FROM candidates WHERE id=?", (v[0],)).fetchone()
-        _sym=(_srow["symbol_path"] or "") if _srow else ""
+        _sym=(row["symbol_path"] or "")
         self.c_symbol_img.delete(0,"end")
         if _sym:
             self.c_symbol_img.insert(0,_sym)
@@ -1151,22 +1208,27 @@ class AdminApp(tk.Tk):
                 "ORDER BY id DESC LIMIT 1",(eid,)).fetchall()
         cid=rows[0]["id"] if rows else None
 
-        # Optional candidate photo: copy + record it BEFORE the
-        # Sepolia call so its file name can go on-chain as photoRef.
+        # The photo file name that will go on-chain as photoRef is
+        # deterministic (candidate_<id>.<ext>), so it can be computed
+        # now WITHOUT copying any file: the chosen photo/symbol files
+        # are copied into data/candidate_photos only AFTER the chain
+        # call succeeds, so a failed call never leaves orphan files
+        # behind or replaces stored files early.
         photo_name=""
-        if cid and self.c_photo.get().strip():
-            try:
-                photo_name=self._cand_store_photo(cid)
-            except ValueError as exc:
+        _photo_src=self.c_photo.get().strip()
+        _symbol_src=self.c_symbol_img.get().strip()
+        if cid and _photo_src:
+            if not os.path.isfile(_photo_src):
                 voting_db.delete_candidate(cid)
-                self._flash(self.cand_msg,False,str(exc))
+                self._flash(self.cand_msg,False,
+                            f"The photo file could not be found: {_photo_src}")
                 self._refresh_candidates(); return
-        if cid and self.c_symbol_img.get().strip():
-            try:
-                self._cand_store_symbol(cid)
-            except ValueError as exc:
+            photo_name=f"candidate_{cid}{os.path.splitext(_photo_src)[1].lower() or '.jpg'}"
+        if cid and _symbol_src:
+            if not os.path.isfile(_symbol_src):
                 voting_db.delete_candidate(cid)
-                self._flash(self.cand_msg,False,str(exc))
+                self._flash(self.cand_msg,False,
+                            f"The symbol image file could not be found: {_symbol_src}")
                 self._refresh_candidates(); return
 
         # --- Sepolia path: also call the contract (background thread) ---
@@ -1184,15 +1246,72 @@ class AdminApp(tk.Tk):
             def work():
                 err=svc.connect_or_none()
                 if err: return ("conn",err)
+                # Chain state BEFORE the call, so a reported failure
+                # can be checked against the chain itself (below).
+                count_before=es.get_onchain_candidate_count(svc,e)
                 ok2,msg2,cand_tx=es.add_candidate_onchain(
                     svc,e,name,party,symbol,constituency,
                     ballot_type,
                     candidate_id=cid, photo_ref=photo_name or "")
-                return ("chain",ok2,msg2,cand_tx)
+                if ok2: return ("chain",True,msg2,cand_tx)
+                # A reported failure can be AMBIGUOUS (e.g. the
+                # receipt wait timed out after the transaction was
+                # broadcast): the candidate may actually be on-chain.
+                # Only the chain can prove absence - if the count did
+                # not grow and both reads worked, the failure is
+                # definitive; if the count grew, the candidate landed
+                # despite the report; anything else stays uncertain
+                # and the local row must NOT be deleted on that
+                # basis alone.
+                count_after=es.get_onchain_candidate_count(svc,e)
+                if (count_before is not None and count_after is not None
+                        and count_after<=count_before):
+                    return ("chain",False,msg2,"")
+                if (count_before is not None and count_after is not None
+                        and count_after>count_before):
+                    return ("landed",msg2)
+                return ("uncertain",msg2)
+            def _store_files():
+                # Chain success (or a kept uncertain row): now copy
+                # the chosen photo/symbol files into place.
+                if cid and self.c_photo.get().strip():
+                    self._cand_store_photo(cid)
+                if cid and self.c_symbol_img.get().strip():
+                    self._cand_store_symbol(cid)
             def done(res,exc):
                 if exc is not None:
-                    if cid: voting_db.delete_candidate(cid)
-                    self._flash(self.cand_msg,False,str(exc))
+                    # The background call itself failed before any
+                    # verdict: the outcome is unknown, so keep the
+                    # local row (and store its files) for verification
+                    # instead of deleting it.
+                    try: _store_files()
+                    except ValueError: pass
+                    self._flash(self.cand_msg,False,
+                                "Outcome uncertain - verify on-chain "
+                                f"before retrying. ({exc})")
+                    self._refresh_candidates(); return
+                if res[0]=="uncertain":
+                    try: _store_files()
+                    except ValueError: pass
+                    sl.log("Blockchain","add_candidate_uncertain",
+                           f"Candidate {cid}: on-chain outcome uncertain after: {res[1]}",
+                           status="warn")
+                    self._flash(self.cand_msg,False,
+                                "Outcome uncertain - verify on-chain "
+                                "before retrying. The candidate was "
+                                "kept locally; do not add it again "
+                                "until the chain has been checked.")
+                    self._refresh_candidates(); return
+                if res[0]=="landed":
+                    try: _store_files()
+                    except ValueError as exc2:
+                        self._flash(self.cand_msg,False,str(exc2))
+                        self._refresh_candidates(); return
+                    self._flash(self.cand_msg,True,
+                                "Candidate confirmed on-chain (the "
+                                "chain state shows it landed despite "
+                                "an uncertain response).")
+                    self._clear_candidate()
                     self._refresh_candidates(); return
                 if res[0]=="conn":
                     self._flash(self.bc_msg,False,f"Cannot reach contract: {res[1]}")
@@ -1205,11 +1324,20 @@ class AdminApp(tk.Tk):
                     self._refresh_candidates(); return
                 ok2,msg2,cand_tx=res[1],res[2],res[3]
                 if ok2:
+                    try: _store_files()
+                    except ValueError as exc2:
+                        self._flash(self.cand_msg,False,
+                                    "Candidate added on-chain, but "
+                                    f"storing its files failed: {exc2}")
+                        self._refresh_candidates(); return
                     if cid and cand_tx:
                         voting_db.add_candidate_txhash(cid,cand_tx)
                     self._flash(self.cand_msg,True,msg2)
                 else:
-                    # Contract failed — roll back local insert
+                    # Definitive contract failure (the chain proved
+                    # the candidate absent) - roll back local insert.
+                    # No photo/symbol files were written yet, so
+                    # there is nothing else to clean up.
                     if cid: voting_db.delete_candidate(cid)
                     self._flash(self.cand_msg,False,f"Contract rejected: {msg2}")
                     self._refresh_candidates(); return
@@ -1218,6 +1346,17 @@ class AdminApp(tk.Tk):
             self._run_chain(work,done,"Add Candidate",self.cand_msg)
             return
         else:
+            # Local path: no chain call, so store the files now.
+            if cid:
+                try:
+                    if self.c_photo.get().strip():
+                        self._cand_store_photo(cid)
+                    if self.c_symbol_img.get().strip():
+                        self._cand_store_symbol(cid)
+                except ValueError as exc:
+                    voting_db.delete_candidate(cid)
+                    self._flash(self.cand_msg,False,str(exc))
+                    self._refresh_candidates(); return
             self._flash(self.cand_msg,True,"Candidate added (local only).")
 
         self._clear_candidate()
@@ -1244,24 +1383,32 @@ class AdminApp(tk.Tk):
                         "be matched to a voter."); return
         e=self._candidate_election(cid)
         mode=config.normalize_mode(e["mode"] or "") if e else ""
-        # Store any newly chosen photo/symbol first (pending-only
-        # guard inside the setters) so the photo file name can go
-        # on-chain as photoRef, mirroring the add flow.
-        photo_name=""
-        if self.c_photo.get().strip():
-            try:
-                photo_name=self._cand_store_photo(cid)
-            except ValueError as exc:
-                self._flash(self.cand_msg,False,str(exc)); self._refresh_candidates(); return
-        if self.c_symbol_img.get().strip():
-            try:
-                self._cand_store_symbol(cid)
-            except ValueError as exc:
-                self._flash(self.cand_msg,False,str(exc)); self._refresh_candidates(); return
-        if not photo_name:
-            with voting_db.get_connection() as conn:
-                row=conn.execute("SELECT photo_path FROM candidates WHERE id=?",(cid,)).fetchone()
-            photo_name=row["photo_path"] if row else ""
+        # The photoRef for a possible on-chain call is computed
+        # WITHOUT copying any file: the stored name is deterministic
+        # (candidate_<id>.<ext>). Files are copied into
+        # data/candidate_photos only after the edit succeeds (for
+        # Sepolia: after the chain confirms), mirroring the add flow,
+        # so a failed edit never replaces the stored files early.
+        with voting_db.get_connection() as conn:
+            _prow=conn.execute("SELECT photo_path FROM candidates WHERE id=?",(cid,)).fetchone()
+        _cur_photo=(_prow["photo_path"] or "") if _prow else ""
+        _photo_src=self.c_photo.get().strip()
+        if _photo_src and _photo_src!=_cur_photo:
+            photo_name=f"candidate_{cid}{os.path.splitext(_photo_src)[1].lower() or '.jpg'}"
+        else:
+            photo_name=_cur_photo
+        if mode!="sepolia":
+            # Local path: no chain call, so store the files now.
+            if _photo_src:
+                try:
+                    photo_name=self._cand_store_photo(cid)
+                except ValueError as exc:
+                    self._flash(self.cand_msg,False,str(exc)); self._refresh_candidates(); return
+            if self.c_symbol_img.get().strip():
+                try:
+                    self._cand_store_symbol(cid)
+                except ValueError as exc:
+                    self._flash(self.cand_msg,False,str(exc)); self._refresh_candidates(); return
         if mode=="sepolia":
             # Audit fix: edits sync on-chain during Setup - they are
             # no longer local-only.
@@ -1278,13 +1425,44 @@ class AdminApp(tk.Tk):
                 return ("chain",ok2,msg2,tx2)
             def done(res,exc):
                 if exc is not None:
-                    self._flash(self.cand_msg,False,str(exc)); return
+                    # Unknown outcome: the local row was NOT changed
+                    # and no files were written - verify on-chain
+                    # before retrying.
+                    self._flash(self.cand_msg,False,
+                                "Outcome uncertain - verify on-chain "
+                                f"before retrying. ({exc})"); return
                 if res[0]=="conn":
                     self._flash(self.cand_msg,False,f"Cannot reach contract: {res[1]}"); return
                 ok2,msg2=res[1],res[2]
                 if ok2:
                     ok3,msg3=voting_db.update_candidate(cid,name,party,symbol,const)
+                    if ok3:
+                        # Chain confirmed: now copy any newly chosen
+                        # photo/symbol files into place.
+                        try:
+                            if self.c_photo.get().strip():
+                                self._cand_store_photo(cid)
+                            if self.c_symbol_img.get().strip():
+                                self._cand_store_symbol(cid)
+                        except ValueError as exc2:
+                            self._flash(self.cand_msg,False,
+                                        "Candidate updated on-chain, "
+                                        "but storing its files failed: "
+                                        f"{exc2}")
+                            self._refresh_candidates(); return
                     self._flash(self.cand_msg,ok3,msg3 if ok3 else msg2)
+                elif msg2.startswith("Contract rejected:") and "reverted" not in msg2.lower():
+                    # Not a proven revert (e.g. a receipt timeout
+                    # after broadcast): the edit may have landed
+                    # on-chain. The local row is left unchanged -
+                    # verify on-chain before retrying.
+                    sl.log("Blockchain","edit_candidate_uncertain",
+                           f"Candidate {cid}: on-chain outcome uncertain after: {msg2}",
+                           status="warn")
+                    self._flash(self.cand_msg,False,
+                                "Outcome uncertain - verify on-chain "
+                                "before retrying. The local record "
+                                "was left unchanged.")
                 else:
                     self._flash(self.cand_msg,False,msg2)
                 self._refresh_candidates()
@@ -1342,7 +1520,6 @@ class AdminApp(tk.Tk):
         self.s_election=ttk.Combobox(top,state="readonly",width=40)
         self.s_election.pack(side="left",padx=6)
         tk.Button(top,text="Show Results",bg=BTN_BG,fg="white",command=self.show_results).pack(side="left",padx=4)
-        tk.Button(top,text="Verify Ledger",bg=BTN_OK,fg="white",command=self.verify_ledger).pack(side="left",padx=4)
         self.r_tree=ttk.Treeview(f,columns=("cand","party","symbol","const","votes"),show="headings",height=10)
         for ci,(txt,w) in enumerate([("Candidate",200),("Party",160),("Symbol",90),("Const",100),("Votes",80)]):
             self.r_tree.heading(f"#{ci+1}",text=txt); self.r_tree.column(f"#{ci+1}",width=w)
@@ -1369,10 +1546,6 @@ class AdminApp(tk.Tk):
         self.summary.config(text=(f"Total votes: {res['total']}   Eligible: {st['eligible']}   "
                                   f"Turnout: {st['turnout_percent']}%   {res['tx_status_note']}{note}"))
         self.ledger_label.config(text=ver,fg=BTN_OK if res["verified"] else BTN_RED)
-    def verify_ledger(self):
-        ok,m=es.verify_blockchain()
-        self.ledger_label.config(text=m,fg=BTN_OK if ok else BTN_RED)
-
     def _build_blockchain_tab(self):
         f=self.t_bc
         top=tk.Frame(f,bg=APP_BG); top.pack(fill="x",padx=10,pady=6)
@@ -1674,13 +1847,23 @@ class AdminApp(tk.Tk):
                 bal=svc.w3.eth.get_balance(owner.address)
             except Exception as exc:
                 return ("balerr",str(exc))
+            # Only voters who still need funding count towards the
+            # required balance: no wallet row yet, or a wallet stuck
+            # at unfunded/pending/funding_failed. Funded voters need
+            # registration only (no new funding); registered voters
+            # need nothing.
+            need_funding=0
+            for v in voters:
+                w=voting_db.get_wallet(v["id"])
+                if w is None or (w["status"] or "") in ("unfunded","pending","funding_failed"):
+                    need_funding+=1
             per_wallet=ws.FUNDING_WEI
-            need=per_wallet*len(voters)
+            need=per_wallet*need_funding
             if bal<need:
                 shortfall=need-bal
                 msg_txt=(f"Admin balance ({svc.w3.from_wei(bal,'ether'):.4f} ETH) "
                          f"is below the required {svc.w3.from_wei(need,'ether'):.4f} ETH "
-                         f"for {len(voters)} voter(s). "
+                         f"for {need_funding} voter(s) still needing funding. "
                          f"Shortfall: {svc.w3.from_wei(shortfall,'ether'):.4f} ETH. "
                          f"Top up at https://sepolia-faucet.pk910.de/")
                 return ("lowbal",msg_txt)
@@ -1733,6 +1916,7 @@ class AdminApp(tk.Tk):
         self.rv_sel=ttk.Combobox(top,state="readonly",width=40); self.rv_sel.pack(side="left",padx=6)
         tk.Button(top,text="Run Reveal & Count",bg=BTN_WARN,fg="white",command=self._do_reveal).pack(side="left",padx=4)
         tk.Button(top,text="Refresh",command=self._refresh_reveals).pack(side="left")
+        tk.Button(top,text="Re-check Stuck Votes",command=self._recheck_stuck_votes).pack(side="left",padx=4)
         self.rv_status=tk.Label(f,text="No reveal run yet.",fg="#555",bg=APP_BG,anchor="w",
                                 wraplength=980,justify="left")
         self.rv_status.pack(fill="x",padx=12,pady=4)
@@ -1758,7 +1942,7 @@ class AdminApp(tk.Tk):
         if not eid: msg.showwarning("No election","Select an election in the dropdown."); return
         e=self._emap[self.rv_sel.get()]
         if config.normalize_mode(e["mode"])!="sepolia":
-            msg.showinfo("Local Prototype","Reveal & Count is for Sepolia elections only. Local Prototype elections tally from the offline ledger.")
+            msg.showinfo("Sepolia Elections Only","Reveal & Count is available for Sepolia elections only.")
             return
         if self._chain_busy:
             self.rv_status.config(text=f"{self._chain_op or 'Operation'} chal raha hai, intezar karein...",fg=BTN_RED)
@@ -1783,6 +1967,98 @@ class AdminApp(tk.Tk):
         self._run_chain(work,done,"Reveal & Count")
 
 
+    def _recheck_stuck_votes(self):
+        """Reconcile 'sent_unconfirmed' commits with the chain.
+
+        A vote whose commit broadcast outcome was never confirmed
+        leaves its pending-reveal row in 'sent_unconfirmed'. For each
+        such row the chain is asked what actually happened: a good
+        receipt or an on-chain commitment marks the row 'committed';
+        a reverted receipt, or a transaction the node has never seen
+        with no on-chain commitment, marks it 'failed' (which frees
+        the voter to vote again); anything else is left untouched.
+        All chain reads happen first, so an RPC failure changes
+        nothing."""
+        eid=self._rv_election_id()
+        if not eid: msg.showwarning("No election","Select an election in the dropdown."); return
+        e=self._emap[self.rv_sel.get()]
+        if config.normalize_mode(e["mode"])!="sepolia":
+            msg.showinfo("Sepolia Elections Only","Re-check Stuck Votes is available for Sepolia elections only.")
+            return
+        svc=self._svc if self._svc is not None else es.get_web3_service()
+        if svc is None:
+            self.rv_status.config(text="Not connected. Click Connect first.",fg=BTN_RED)
+            return
+        if self._chain_busy:
+            self.rv_status.config(text="Another operation is in progress, please wait...",fg=BTN_RED)
+            return
+        def work():
+            err=svc.connect_or_none()
+            if err: return ("conn",err)
+            rows=voting_db.get_pending_reveals(eid,"sent_unconfirmed")
+            if not rows: return ("none",0,0,0)
+            contract=svc.get_contract(e["contract_address"])
+            # Phase 1: chain reads only - any RPC failure aborts
+            # before a single row is changed.
+            checks=[]
+            for r in rows:
+                tx=(r["commit_tx_hash"] or "").strip()
+                w=voting_db.get_wallet(r["voter_id"])
+                if w is None:
+                    checks.append((r,tx,None,None,None)); continue
+                receipt=svc.get_receipt_by_hash(tx) if tx else None
+                landed=contract.functions.hasCommitted(
+                    e["onchain_id"],w["address"],
+                    0 if r["ballot_type"]=="NA" else 1).call()
+                known=svc.get_transaction_by_hash(tx) if tx else None
+                checks.append((r,tx,receipt,landed,known))
+            # Phase 2: apply the verdicts and log each outcome.
+            n_committed=n_failed=n_left=0
+            for r,tx,receipt,landed,known in checks:
+                if receipt is None and landed is None:
+                    n_left+=1
+                    sl.log("Admin","stuck_vote_recheck",
+                           f"Row {r['id']}: no wallet on record; left unchanged.",
+                           tx_hash=tx,status="warn")
+                    continue
+                rstatus=getattr(receipt,"status",None) if receipt is not None else None
+                if rstatus==1 or landed:
+                    voting_db.update_pending_commit(r["id"],tx,"committed")
+                    n_committed+=1
+                    sl.log("Admin","stuck_vote_recheck",
+                           f"Row {r['id']}: commit confirmed on-chain; marked committed.",
+                           tx_hash=tx,status="ok")
+                elif rstatus==0 or (receipt is None and known is None and not landed):
+                    voting_db.update_pending_commit(r["id"],"","failed")
+                    n_failed+=1
+                    sl.log("Admin","stuck_vote_recheck",
+                           f"Row {r['id']}: commit never landed; marked failed so the voter can vote again.",
+                           tx_hash=tx,status="warn")
+                else:
+                    n_left+=1
+                    sl.log("Admin","stuck_vote_recheck",
+                           f"Row {r['id']}: outcome still unknown; left unchanged.",
+                           tx_hash=tx,status="warn")
+            return ("done",n_committed,n_failed,n_left)
+        def done(res,exc):
+            if exc is not None:
+                self.rv_status.config(text=f"Re-check failed: {exc} No rows were changed.",fg=BTN_RED)
+                return
+            if res[0]=="conn":
+                self.rv_status.config(text=f"Cannot reach contract: {res[1]} No rows were changed.",fg=BTN_RED)
+                return
+            if res[0]=="none":
+                self.rv_status.config(text="No stuck (sent_unconfirmed) votes for this election.",fg=BTN_OK)
+                return
+            _,nc,nf,nl=res
+            self.rv_status.config(
+                text=(f"Stuck votes re-checked: {nc} marked committed, "
+                      f"{nf} marked failed (those voters may vote again), "
+                      f"{nl} left unchanged."),
+                fg=BTN_OK if nl==0 else BTN_WARN)
+            self._refresh_reveals()
+        self._run_chain(work,done,"Re-check Stuck Votes")
+
     def _build_security_tab(self):
         f=self.t_log
         top=tk.Frame(f,bg=APP_BG); top.pack(fill="x",padx=10,pady=8)
@@ -1800,8 +2076,7 @@ class AdminApp(tk.Tk):
     def _refresh_log(self):
         self.log_tree.delete(*self.log_tree.get_children())
         src=self.log_src.get()
-        for r in sl.get_entries(100000):
-            if src!="All" and r["source"]!=src: continue
+        for r in voting_db.get_security_log(1000, source=(src if src!="All" else None)):
             self.log_tree.insert("","end",values=(r["timestamp"],r["source"],r["event"],r["status"],
                                                   r["message"],(r["tx_hash"] or "")))
 

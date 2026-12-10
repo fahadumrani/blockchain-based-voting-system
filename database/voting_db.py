@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS voters (
                                       -- audit-4 fix 6; NOT sensitive data)
     constituency TEXT NOT NULL,
     provincial_constituency TEXT DEFAULT '',  -- subai halqa (PB-...)
+    retired INTEGER DEFAULT 0,        -- audit-5 fix 5: NADRA record
+                                      -- removed -> retired, never deleted
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS elections (
@@ -119,6 +121,8 @@ def _migrate_add_missing_columns(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "voters", "provincial_constituency",
                            "TEXT DEFAULT ''")
     _add_column_if_missing(conn, "voters", "nadra_id", "INTEGER")
+    _add_column_if_missing(conn, "voters", "retired",
+                           "INTEGER DEFAULT 0")
     _add_column_if_missing(conn, "security_log", "cnic_hash",
                            "TEXT DEFAULT ''")
     _add_column_if_missing(conn, "login_attempts", "first_fail_at",
@@ -157,6 +161,7 @@ def get_connection() -> sqlite3.Connection:
 def init_db() -> None:
     """Create tables if missing. Safe to run repeatedly."""
     with get_connection() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
     migrate()
 
@@ -185,6 +190,7 @@ _VOTERS_BODY = """
     nadra_id INTEGER,
     constituency TEXT NOT NULL,
     provincial_constituency TEXT DEFAULT '',
+    retired INTEGER DEFAULT 0,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 """
 
@@ -219,7 +225,8 @@ def migrate() -> None:
             _rebuild_table(conn, "voters", _VOTERS_BODY,
                            ["id", "cnic_hash", "nadra_id",
                             "constituency",
-                            "provincial_constituency", "created_at"])
+                            "provincial_constituency", "retired",
+                            "created_at"])
         if "'reveal'" not in _table_sql(conn, "elections"):
             _rebuild_table(conn, "elections", _ELECTIONS_BODY,
                            ["id", "title", "ballot_type", "status",
@@ -251,55 +258,79 @@ MAX_LOGIN_FAILS = 5        # failed face matches before a lockout
 LOGIN_LOCK_MINUTES = 10    # lockout duration
 
 
-def login_lock_seconds(cnic_hash: str) -> int:
-    """Seconds left on this CNIC's lockout (0 = not locked)."""
-    from datetime import datetime
+def _lockout_key(cnic_hash: str, scope: str = "") -> str:
+    """Lockout accounting key. With a scope (the client IP), failures
+    count per (CNIC, IP) pair - audit-5 fix 3/4: a stranger failing
+    face matches from their own address can no longer lock the real
+    voter out of the website. Without a scope the key is the bare
+    CNIC hash (the original behaviour, kept for other callers)."""
+    return f"{cnic_hash}|{scope}" if scope else cnic_hash
+
+
+def _parse_lock_dt(value):
+    """Parse a stored lockout timestamp; naive values written by
+    older code are read as UTC."""
+    from datetime import datetime, timezone
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def login_lock_seconds(cnic_hash: str, scope: str = "") -> int:
+    """Seconds left on this (CNIC, scope) lockout (0 = not locked)."""
+    from datetime import datetime, timezone
     with get_connection() as conn:
         row = conn.execute(
             "SELECT locked_until FROM login_attempts WHERE cnic_hash=?",
-            (cnic_hash,)).fetchone()
+            (_lockout_key(cnic_hash, scope),)).fetchone()
     if not row or not row["locked_until"]:
         return 0
-    try:
-        until = datetime.fromisoformat(row["locked_until"])
-    except ValueError:
+    until = _parse_lock_dt(row["locked_until"])
+    if until is None:
         return 0
-    secs = int((until - datetime.utcnow()).total_seconds())
+    secs = int((until - datetime.now(timezone.utc)).total_seconds())
     return secs if secs > 0 else 0
 
 
-def record_login_failure(cnic_hash: str) -> bool:
+def record_login_failure(cnic_hash: str, scope: str = "") -> bool:
     """Count one failed face match. Returns True when this failure
     trips the lockout (MAX_LOGIN_FAILS reached).
 
     Failures only accumulate inside a LOGIN_LOCK_MINUTES window
     (audit fix M3): a failure older than the window no longer counts
-    toward the lock - the window restarts at the next failure."""
-    from datetime import datetime, timedelta
-    now = datetime.utcnow()
+    toward the lock - the window restarts at the next failure.
+
+    Audit-5 hygiene: the read-modify-write runs under BEGIN
+    IMMEDIATE so two simultaneous failures cannot lose a count, and
+    timestamps are timezone-aware (datetime.utcnow() is deprecated).
+    """
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
     window = timedelta(minutes=LOGIN_LOCK_MINUTES)
-    with get_connection() as conn:
+    key = _lockout_key(cnic_hash, scope)
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT fails, locked_until, first_fail_at FROM login_attempts"
-            " WHERE cnic_hash=?", (cnic_hash,)).fetchone()
+            " WHERE cnic_hash=?", (key,)).fetchone()
         fails = (row["fails"] if row else 0) + 1
         first_fail_at = row["first_fail_at"] if row else ""
         locked_until = row["locked_until"] if row else ""
         lock_active = False
         if locked_until:
-            try:
-                lock_active = datetime.fromisoformat(locked_until) > now
-            except ValueError:
-                lock_active = False
+            parsed_lock = _parse_lock_dt(locked_until)
+            lock_active = bool(parsed_lock and parsed_lock > now)
         if not lock_active:
             window_expired = True
             if first_fail_at:
-                try:
-                    window_expired = (
-                        now - datetime.fromisoformat(first_fail_at)
-                        > window)
-                except ValueError:
-                    window_expired = True
+                parsed_first = _parse_lock_dt(first_fail_at)
+                if parsed_first is not None:
+                    window_expired = (now - parsed_first > window)
             if window_expired:
                 fails = 1
                 first_fail_at = now.isoformat()
@@ -313,16 +344,18 @@ def record_login_failure(cnic_hash: str) -> bool:
             " ON CONFLICT(cnic_hash) DO UPDATE SET"
             " fails=excluded.fails, locked_until=excluded.locked_until,"
             " first_fail_at=excluded.first_fail_at",
-            (cnic_hash, fails, locked_until, first_fail_at))
+            (key, fails, locked_until, first_fail_at))
         conn.commit()
+    finally:
+        conn.close()
     return tripped
 
 
-def clear_login_failures(cnic_hash: str) -> None:
+def clear_login_failures(cnic_hash: str, scope: str = "") -> None:
     """A successful login wipes the failure counter."""
     with get_connection() as conn:
         conn.execute("DELETE FROM login_attempts WHERE cnic_hash=?",
-                     (cnic_hash,))
+                     (_lockout_key(cnic_hash, scope),))
         conn.commit()
 
 
@@ -380,7 +413,8 @@ def get_all_voters() -> list:
     """List all registered voters (Admin app / wallet provisioning)."""
     with get_connection() as conn:
         return conn.execute(
-            "SELECT id, constituency, created_at FROM voters ORDER BY id"
+            "SELECT id, constituency, created_at FROM voters"
+            " WHERE COALESCE(retired, 0) = 0 ORDER BY id"
         ).fetchall()
 
 
@@ -486,13 +520,24 @@ def add_candidate(election_id: int, name: str, party: str, symbol: str,
         return False, "Election not found."
     if election["status"] != "pending":
         return False, "Candidates can only be managed before voting starts."
+    # Audit-5 fix 17: the constituency must match the ballot type
+    # (NA-... for a National ballot, a provincial prefix for a
+    # Provincial ballot) and is stored normalised ('na-254' ->
+    # 'NA-254'), using the one shared implementation in config.
+    norm_const = config.normalize_candidate_constituency(
+        constituency, election["ballot_type"])
+    if norm_const is None:
+        return False, ("Candidate constituency must be NA-<number> "
+                       "for a National Assembly ballot or PB-/PP-/"
+                       "PS-/PK-<number> for a Provincial Assembly "
+                       "ballot.")
     with get_connection() as conn:
         conn.execute(
             "INSERT INTO candidates (election_id, name, party, symbol,"
             " constituency, photo_path, symbol_path)"
             " VALUES (?,?,?,?,?,?,?)",
             (election_id, name.strip(), party.strip(), symbol.strip(),
-             constituency.strip(), (photo_path or "").strip(),
+             norm_const, (photo_path or "").strip(),
              (symbol_path or "").strip()),
         )
     return True, "Candidate added."
@@ -555,17 +600,25 @@ def update_candidate(candidate_id: int, name: str, party: str, symbol: str,
         return False, "Candidate constituency is required."
     with get_connection() as conn:
         election = conn.execute(
-            "SELECT e.status FROM candidates c JOIN elections e"
-            " ON e.id = c.election_id WHERE c.id = ?", (candidate_id,)
+            "SELECT e.status, e.ballot_type FROM candidates c JOIN"
+            " elections e ON e.id = c.election_id WHERE c.id = ?",
+            (candidate_id,)
         ).fetchone()
         if not election:
             return False, "Candidate not found."
         if election["status"] != "pending":
             return False, "Candidates can only be edited before voting starts."
+        norm_const = config.normalize_candidate_constituency(
+            constituency, election["ballot_type"])
+        if norm_const is None:
+            return False, ("Candidate constituency must be NA-<number>"
+                           " for a National Assembly ballot or PB-/PP-/"
+                           "PS-/PK-<number> for a Provincial Assembly"
+                           " ballot.")
         conn.execute(
             "UPDATE candidates SET name=?, party=?, symbol=?, constituency=?"
             " WHERE id=?",
-            (name.strip(), party.strip(), symbol.strip(), constituency.strip(),
+            (name.strip(), party.strip(), symbol.strip(), norm_const,
              candidate_id),
         )
     return True, "Candidate updated."
@@ -617,8 +670,16 @@ def log_security(source: str, event: str, message: str, tx_hash: str = "",
              cnic_hash or ""))
 
 
-def get_security_log(limit: int = 200) -> list:
+def get_security_log(limit: int = 200, source: str = None) -> list:
+    """Latest security-log entries, newest first. The optional source
+    filter runs in SQL (audit-5 hygiene) instead of filtering a full
+    page in the Admin UI."""
     with get_connection() as conn:
+        if source:
+            return conn.execute(
+                "SELECT * FROM security_log WHERE source=?"
+                " ORDER BY id DESC LIMIT ?", (source, limit)
+            ).fetchall()
         return conn.execute(
             "SELECT * FROM security_log ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()

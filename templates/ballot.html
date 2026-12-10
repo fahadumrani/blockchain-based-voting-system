@@ -3,12 +3,14 @@
 {% block content %}
 {% if election %}
   <h2>{{ election.title }} <span class="badge badge-{{ election.status }}">{{ election.status|upper }}</span></h2>
-  <p class="muted">Ballot type: <strong>{{ election.ballot_type }}</strong> &middot; Your constituency: <strong>{{ ballot_constituency }}</strong></p>
+  <p class="muted">Ballot type: <strong>{{ election.ballot_type }}</strong>{% if ballot_constituency %} &middot; Your constituency: <strong>{{ ballot_constituency }}</strong>{% endif %}</p>
 
   {% if already_voted %}
     <div class="alert alert-info">You have already cast your vote in this ballot.</div>
   {% elif election.status != 'active' %}
     <div class="alert alert-error">This election is not open for voting (status: {{ election.status }}).</div>
+  {% elif no_halqa %}
+    <div class="alert alert-error">No constituency is assigned to you for this ballot in your NADRA record, so there are no candidates for you in this election. Please contact the NADRA office to correct your record.</div>
   {% elif not candidates %}
     <div class="alert alert-error">There are no candidates in your constituency ({{ ballot_constituency }}) for this election.</div>
   {% else %}

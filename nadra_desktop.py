@@ -8,6 +8,47 @@ voting data or results. Login is face-only: the
 officer's face, matched against the photo stored in the NADRA
 database - there is no password at all.
 """
+# --- Automatic library installation -------------------------------------
+# If a required library is missing, it is installed with pip and the
+# application restarts itself once, so this file can be run directly
+# on a fresh computer. Python itself must be installed beforehand.
+def _ensure_libraries(required):
+    import importlib.util
+    import os
+    import subprocess
+    import sys
+
+    missing = [pkg for module, pkg in required
+               if importlib.util.find_spec(module) is None]
+    if not missing:
+        return
+    if os.environ.get("_VOTING_LIBS_OK") == "1":
+        print("The following required libraries are still missing: "
+              + ", ".join(missing))
+        print("Please install them manually:")
+        print("    python -m pip install " + " ".join(missing))
+        raise SystemExit(1)
+    print("Installing the required libraries: " + ", ".join(missing))
+    print("This one-time download may take several minutes...")
+    try:
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", *missing])
+    except Exception:
+        print("The automatic installation failed. Please check the")
+        print("internet connection and install manually:")
+        print("    python -m pip install " + " ".join(missing))
+        raise SystemExit(1)
+    os.environ["_VOTING_LIBS_OK"] = "1"
+    raise SystemExit(subprocess.call([sys.executable] + sys.argv))
+
+
+if __name__ == "__main__":
+    _ensure_libraries([
+        ("cv2", "opencv-python"),
+        ("PIL", "Pillow"),
+        ("deepface", "deepface"),
+        ("numpy", "numpy")
+    ])
 import base64
 import sys
 import os
@@ -576,6 +617,13 @@ class NadraLogin(tk.Tk):
                 pass
             self._open_main_app()
         elif detail.startswith("too_dark"):
+            try:
+                _sl.log("NADRA", "nadra_login_too_dark",
+                        "NADRA officer face login refused: "
+                        "insufficient lighting.",
+                        status="warn")
+            except Exception:
+                pass
             messagebox.showwarning(
                 "Insufficient Lighting",
                 "The lighting is insufficient. Please move to a "
@@ -587,11 +635,25 @@ class NadraLogin(tk.Tk):
                 "No photograph exists in the officer's record. Please "
                 "record one through the setup option.")
         elif detail.startswith("no_match"):
+            try:
+                _sl.log("NADRA", "nadra_login_no_match",
+                        "NADRA officer face login refused: face "
+                        "does not match the recorded photograph.",
+                        status="warn")
+            except Exception:
+                pass
             messagebox.showerror(
                 "Face Login Failed",
                 "Access denied. This face does not match the officer's "
                 "recorded photograph.")
         elif detail.startswith("no_face"):
+            try:
+                _sl.log("NADRA", "nadra_login_no_face",
+                        "NADRA officer face login refused: no face "
+                        "detected clearly.",
+                        status="warn")
+            except Exception:
+                pass
             messagebox.showwarning(
                 "Face Login",
                 "No face was detected clearly. Please face the "
@@ -604,6 +666,13 @@ class NadraLogin(tk.Tk):
                 "Please launch the application through start_nadra.bat, "
                 "which uses the correct Python installation.")
         else:
+            try:
+                _sl.log("NADRA", "nadra_login_failed",
+                        "NADRA officer face login refused. "
+                        f"Detail: {detail}",
+                        status="warn")
+            except Exception:
+                pass
             messagebox.showerror(
                 "Face Login",
                 "Face login could not be completed. Please try again.")
@@ -612,7 +681,7 @@ class NadraLogin(tk.Tk):
 class NadraApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("NADRA Chief Executive - Citizen Records (Prototype)")
+        self.title("NADRA Chief Executive - Citizen Records")
         self.geometry("900x620")
         self.configure(bg=APP_BG)
         nadra_db.init_db()
@@ -624,7 +693,7 @@ class NadraApp(tk.Tk):
 
     # ---------- UI ----------
     def _build_ui(self):
-        header = tk.Label(self, text="NADRA: Citizen Records (Prototype)",
+        header = tk.Label(self, text="NADRA: Citizen Records",
                           font=("Segoe UI", 14, "bold"), fg="white",
                           bg=HEADER_BG, pady=10)
         header.pack(fill="x")
@@ -702,7 +771,7 @@ class NadraApp(tk.Tk):
         box = ttk.LabelFrame(f, text="Citizen details")
         box.pack(padx=20, pady=20, fill="x")
         self.entries = {}
-        for i, label in enumerate(("CNIC (42101-1234567-1):",
+        for i, label in enumerate(("CNIC (35202-0000005-1):",
                                    "Full Name:",
                                    "Date of Birth (YYYY-MM-DD):",
                                    "Mobile Number:",
@@ -727,7 +796,7 @@ class NadraApp(tk.Tk):
         self.photo_preview.pack(side="left", padx=(12, 0))
         self._preview_img = None
         self._bind_cnic_autohyphen(
-            self.entries["CNIC (42101-1234567-1):"])
+            self.entries["CNIC (35202-0000005-1):"])
         self.form_id = tk.Label(box, text="Mode: ADD NEW", fg="#555")
         self.form_id.grid(row=7, column=0, columnspan=2, sticky="w")
         btns = tk.Frame(box, bg="#f0f0f0")
@@ -801,7 +870,7 @@ class NadraApp(tk.Tk):
     def _bind_cnic_autohyphen(self, entry):
         """Auto-hyphen the CNIC field while typing: the officer types
         digits only and the hyphens appear by themselves
-        (54401-5555555-5) - nobody has to type a hyphen (owner's
+        (35202-0000023-5) - nobody has to type a hyphen (owner's
         rule, 2026-10-31). The value is rebuilt from its digits on
         every key release, so backspace and paste behave too.
         """
@@ -1088,7 +1157,7 @@ class NadraApp(tk.Tk):
                                 "Load a record from the table first "
                                 "(double-click a row).")
             return
-        cnic = self.entries["CNIC (42101-1234567-1):"].get()
+        cnic = self.entries["CNIC (35202-0000005-1):"].get()
         name = self.entries["Full Name:"].get()
         dob = self.entries["Date of Birth (YYYY-MM-DD):"].get()
         mobile = self.entries["Mobile Number:"].get()

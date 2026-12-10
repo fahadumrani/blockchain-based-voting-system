@@ -31,7 +31,7 @@ from database import init_db, nadra_db, voting_db  # noqa: E402
 from services import badge_service, voter_service  # noqa: E402
 
 PASSED = []
-FAHAD_CNIC = "54401-5555555-5"
+FAHAD_CNIC = "35202-0000023-5"
 
 
 def check(name, condition):

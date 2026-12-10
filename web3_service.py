@@ -49,8 +49,70 @@ class BroadcastUncertainError(Exception):
             f"unknown.{detail}")
 
 
+class DefiniteRejectionError(Exception):
+    """The node DEFINITIVELY rejected the transaction (audit-5 fix 1):
+    insufficient funds, a nonce problem, an underpriced replacement,
+    an RPC rate limit, or a revert detected before acceptance. The
+    transaction was never broadcast and its hash will never appear
+    on-chain, so the caller may safely mark the operation failed -
+    unlike BroadcastUncertainError, where the outcome is unknown."""
+
+
+# Node error text (matched case-insensitively) that proves the node
+# REFUSED the transaction: it is not on the chain and never will be
+# under the locally computed hash.
+_DEFINITE_REJECTION_MARKERS = (
+    "insufficient funds", "insufficient balance",
+    "nonce too low", "nonce too high",
+    "replacement transaction underpriced", "transaction underpriced",
+    "max fee per gas less than block base fee",
+    "intrinsic gas too low", "exceeds block gas limit",
+    "invalid sender", "invalid signature",
+    "rate limit", "too many requests", "429",
+    "execution reverted", "vm exception", "revert",
+)
+
+# Node/transport error text that means the response was LOST: the
+# transaction may or may not have been accepted.
+_UNCERTAIN_MARKERS = (
+    "timed out", "timeout", "read timed out", "connect timeout",
+    "connection", "remote disconnected", "max retries exceeded",
+    "temporarily unavailable", "bad gateway", "502", "503", "504",
+    "service unavailable", "gateway",
+)
+
+
+def classify_send_error(exc: Exception) -> str:
+    """Classify a send_raw_transaction failure (audit-5 fix 1):
+      "known"     - the node already holds this exact transaction
+                    ('already known'): treat the broadcast as done.
+      "definite"  - the node refused it: it is NOT on the chain.
+      "uncertain" - the response was lost: outcome unknown.
+    Unknown errors default to "uncertain" - the safe side for a
+    vote, because wrongly resubmitting a landed vote is worse than
+    reconciling one that never landed."""
+    msg = str(exc).lower()
+    if "already known" in msg or "known transaction" in msg:
+        return "known"
+    try:
+        from web3.exceptions import ContractLogicError
+        if isinstance(exc, ContractLogicError):
+            return "definite"
+    except Exception:
+        pass
+    if any(marker in msg for marker in _DEFINITE_REJECTION_MARKERS):
+        return "definite"
+    if any(marker in msg for marker in _UNCERTAIN_MARKERS):
+        return "uncertain"
+    name = exc.__class__.__name__.lower()
+    if "timeout" in name or "connection" in name:
+        return "uncertain"
+    return "uncertain"
+
+
 GAS_MARGIN = 1.15   # 15% safety margin above estimate
-FUNDING_MARGIN = 1.5  # safety margin applied to the per-voter funding amount
+# (FUNDING_MARGIN was removed in the audit-5 pass: nothing used it -
+# the funding amount is config.VOTER_FUNDING_WEI.)
 DEFAULT_TIMEOUT = 180  # seconds to wait for a Sepolia receipt
 
 
@@ -255,6 +317,21 @@ class Web3Service:
             try:
                 self.w3.eth.send_raw_transaction(signed.raw_transaction)
             except Exception as exc:
+                # Audit-5 fix 1: NOT every send failure is uncertain.
+                # A definite rejection (insufficient funds, nonce,
+                # rate limit, revert...) means the transaction is
+                # NOT on the chain - raising BroadcastUncertainError
+                # for it stranded votes in 'sent_unconfirmed' with a
+                # phantom hash. Only a genuinely lost response is
+                # uncertain; 'already known' means the node holds
+                # the transaction, so the broadcast succeeded.
+                kind = classify_send_error(exc)
+                if kind == "known":
+                    return tx_hash
+                if kind == "definite":
+                    raise DefiniteRejectionError(
+                        f"Transaction rejected by the node: {exc}"
+                    ) from exc
                 raise BroadcastUncertainError(tx_hash, exc) from exc
             return tx_hash
         return Web3.to_hex(fn.transact({"from": from_addr}))
@@ -273,6 +350,17 @@ class Web3Service:
         """
         try:
             return self.w3.eth.get_transaction_receipt(tx_hash)
+        except Exception:
+            return None
+
+    def get_transaction_by_hash(self, tx_hash: str):
+        """The transaction as this node knows it, or None when the
+        node has never seen it. Used to reconcile an uncertain
+        broadcast (audit-5 fix 1): a stored hash the node does not
+        know AND that produced no on-chain effect is evidence the
+        broadcast never landed."""
+        try:
+            return self.w3.eth.get_transaction(tx_hash)
         except Exception:
             return None
 
@@ -304,6 +392,21 @@ class Web3Service:
             except Exception:
                 base["gasPrice"] = self.w3.eth.gas_price
             signed = self.w3.eth.account.sign_transaction(base, private_key)
-            return Web3.to_hex(self.w3.eth.send_raw_transaction(
-                signed.raw_transaction))
+            # Same audit-5 fix 1 classification as send_transaction:
+            # the funding caller must be able to tell a refused
+            # transfer (safe to retry) from a lost response (check
+            # the wallet balance on-chain before sending again).
+            tx_hash = Web3.to_hex(self.w3.keccak(signed.raw_transaction))
+            try:
+                self.w3.eth.send_raw_transaction(signed.raw_transaction)
+            except Exception as exc:
+                kind = classify_send_error(exc)
+                if kind == "known":
+                    return tx_hash
+                if kind == "definite":
+                    raise DefiniteRejectionError(
+                        f"Funding transfer rejected by the node: {exc}"
+                    ) from exc
+                raise BroadcastUncertainError(tx_hash, exc) from exc
+            return tx_hash
         return Web3.to_hex(self.w3.eth.send_transaction(base))
